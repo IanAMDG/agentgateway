@@ -215,6 +215,9 @@ pub struct Policy {
 		schemars(with = "std::collections::HashMap<String, crate::llm::RouteType>")
 	)]
 	pub routes: SortedRoutes,
+	/// Allow Responses API WebSocket upgrades on routes governed by this policy.
+	#[serde(default, skip_serializing_if = "crate::serdes::is_default")]
+	pub allow_responses_websocket: bool,
 }
 
 fn webhook_header_expressions(g: &PromptGuard) -> impl Iterator<Item = &cel::Expression> {
@@ -830,6 +833,32 @@ impl Policy {
 
 	pub fn has_request_body_mutations(&self) -> bool {
 		self.defaults.is_some() || self.overrides.is_some() || self.transformations.is_some()
+	}
+
+	/// Returns `true` if this policy configures any rule that inspects or mutates request or
+	/// response bodies, rewrites models, or enriches prompts, which cannot be enforced on an
+	/// uninspected Responses WebSocket tunnel.
+	pub fn requires_request_inspection(&self) -> bool {
+		self
+			.prompt_guard
+			.as_ref()
+			.is_some_and(|g| !g.request.is_empty() || !g.response.is_empty())
+			|| self
+				.prompts
+				.as_ref()
+				.is_some_and(|p| !p.prepend.is_empty() || !p.append.is_empty())
+			|| self.defaults.as_ref().is_some_and(|m| !m.is_empty())
+			|| self.overrides.as_ref().is_some_and(|m| !m.is_empty())
+			|| self.transformations.as_ref().is_some_and(|m| !m.is_empty())
+			|| self
+				.final_transformations
+				.as_ref()
+				.is_some_and(|m| !m.is_empty())
+			|| !self.model_aliases.is_empty()
+			|| self
+				.prompt_caching
+				.as_ref()
+				.is_some_and(|c| c.cache_system || c.cache_messages || c.cache_tools)
 	}
 
 	pub fn unmarshal_request<T: RequestType + DeserializeOwned>(
@@ -3006,4 +3035,84 @@ fn test_apply_prompt_guard_regex_reject(#[case] rules: Vec<RegexRule>, #[case] i
 		GuardrailPhase::Request,
 	);
 	assert!(matches!(result, Some(RegexResult::Reject)));
+}
+
+#[cfg(test)]
+mod responses_websocket_policy_tests {
+	use super::*;
+
+	#[test]
+	fn allow_responses_websocket_defaults_false_and_roundtrips() {
+		let default_policy: Policy = serde_json::from_value(serde_json::json!({})).unwrap();
+		assert!(!default_policy.allow_responses_websocket);
+		assert!(!default_policy.requires_request_inspection());
+		let serialized = serde_json::to_value(&default_policy).unwrap();
+		assert!(serialized.get("allowResponsesWebsocket").is_none());
+
+		let opted_in: Policy =
+			serde_json::from_value(serde_json::json!({ "allowResponsesWebsocket": true })).unwrap();
+		assert!(opted_in.allow_responses_websocket);
+		let serialized_in = serde_json::to_value(&opted_in).unwrap();
+		assert_eq!(serialized_in["allowResponsesWebsocket"], true);
+	}
+
+	#[test]
+	fn requires_request_inspection_ignores_empty_maps_and_detects_active_rules() {
+		let empty_maps = Policy {
+			defaults: Some(HashMap::new()),
+			overrides: Some(HashMap::new()),
+			transformations: Some(HashMap::new()),
+			final_transformations: Some(HashMap::new()),
+			prompts: Some(PromptEnrichment {
+				prepend: vec![],
+				append: vec![],
+			}),
+			prompt_guard: Some(PromptGuard {
+				streaming: Default::default(),
+				request: vec![],
+				response: vec![],
+			}),
+			prompt_caching: Some(PromptCachingConfig {
+				cache_system: false,
+				cache_messages: false,
+				cache_tools: false,
+				min_tokens: None,
+				cache_message_offset: 0,
+			}),
+			..Default::default()
+		};
+		assert!(!empty_maps.requires_request_inspection());
+
+		let with_defaults = Policy {
+			defaults: Some(HashMap::from([(
+				"temperature".to_string(),
+				serde_json::json!(0.2),
+			)])),
+			..Default::default()
+		};
+		assert!(with_defaults.requires_request_inspection());
+
+		let with_alias = Policy {
+			model_aliases: HashMap::from([(strng::literal!("fast"), strng::literal!("gpt-5-mini"))]),
+			..Default::default()
+		};
+		assert!(with_alias.requires_request_inspection());
+
+		let with_guard = Policy {
+			prompt_guard: Some(PromptGuard {
+				streaming: Default::default(),
+				request: vec![RequestGuard {
+					rejection: Default::default(),
+					scope: default_content_scope(),
+					kind: RequestGuardKind::Regex(RegexRules {
+						action: Action::Reject,
+						rules: vec![],
+					}),
+				}],
+				response: vec![],
+			}),
+			..Default::default()
+		};
+		assert!(with_guard.requires_request_inspection());
+	}
 }

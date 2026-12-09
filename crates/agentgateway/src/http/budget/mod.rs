@@ -323,7 +323,7 @@ pub(crate) struct BudgetRegistration(HashMap<String, BudgetDefinition>);
 
 /// Deferred charge captured while applying the budget policy and settled once LLM response usage
 /// and cost are available.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BudgetSettlement {
 	policy: BudgetPolicy,
 	budgets: MatchedBudgets,
@@ -566,6 +566,49 @@ impl BudgetPolicy {
 		})
 	}
 
+	#[cfg(test)]
+	pub(crate) fn settlement(&self, budgets: MatchedBudgets) -> BudgetSettlement {
+		BudgetSettlement {
+			policy: self.clone(),
+			budgets,
+		}
+	}
+
+	/// Pre-checks matched budgets at the route stage before backend provider selection.
+	///
+	/// Any exceeded blocking `All` budget blocks immediately. When `can_use_seat` is `false`, any
+	/// exceeded blocking `Paid` budget also blocks immediately. When `can_use_seat` is `true`, the
+	/// route blocks early only if at least one blocking `Seat` budget and at least one blocking
+	/// `Paid` budget are both exceeded, ensuring neither seat nor failover vault requests can run.
+	pub fn check_route_preflight(
+		&self,
+		budgets: &MatchedBudgets,
+		can_use_seat: bool,
+	) -> anyhow::Result<Option<BudgetExceeded>> {
+		if let Some(exceeded) = self.check_all_modes(budgets)? {
+			return Ok(Some(exceeded));
+		}
+		let paid_exceeded = self.check_matching(budgets, |billing_mode| {
+			billing_mode == BudgetBillingMode::Paid
+		})?;
+		if !can_use_seat {
+			return Ok(paid_exceeded);
+		}
+		let seat_exceeded = self.check_matching(budgets, |billing_mode| {
+			billing_mode == BudgetBillingMode::Seat
+		})?;
+		Ok(match (seat_exceeded, paid_exceeded) {
+			(Some(seat), Some(paid)) => Some(BudgetExceeded {
+				retry_after: match (seat.retry_after, paid.retry_after) {
+					(Some(a), Some(b)) => Some(a.min(b)),
+					(Some(a), None) | (None, Some(a)) => Some(a),
+					(None, None) => None,
+				},
+			}),
+			_ => None,
+		})
+	}
+
 	/// Charges completed response cost or tokens to each in-memory counter and its pending database
 	/// delta whose billing mode matches the response credential mode. A counter is advanced first if
 	/// the request crossed a window boundary.
@@ -625,6 +668,20 @@ impl BudgetSettlement {
 		mode: crate::llm::CredentialBillingMode,
 	) -> anyhow::Result<Option<BudgetExceeded>> {
 		self.policy.check_for_mode(&self.budgets, mode)
+	}
+
+	/// Returns `true` if any matched budget applies to `mode` and is configured to block when
+	/// exceeded.
+	pub fn has_blocking_for_mode(&self, mode: crate::llm::CredentialBillingMode) -> bool {
+		self.budgets.budgets.iter().any(|budget| {
+			budget.billing_mode.matches(mode)
+				&& matches!(budget.on_budget_exceeded, BudgetExceededAction::Block)
+		})
+	}
+
+	/// Settles a single incremental turn against this budget handle without consuming it.
+	pub fn settle_turn(&self, response: &LLMContext) {
+		self.policy.settle(&self.budgets, response);
 	}
 
 	pub fn settle(self, response: &LLMContext) {
@@ -1381,6 +1438,162 @@ CREATE TABLE budget_usage (
 		assert!(
 			policy
 				.check_for_mode(&matched, crate::llm::CredentialBillingMode::VaultedApiKey)
+				.unwrap()
+				.is_some()
+		);
+	}
+
+	#[tokio::test]
+	async fn route_preflight_respects_seat_availability_and_mixed_modes() {
+		let pool = sqlx::sqlite::SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.unwrap();
+		let keys: crate::http::apikey::LocalAPIKeys = serde_json::from_value(serde_json::json!({
+			"keys": [{
+				"key": "sk-preflight",
+				"metadata": {"name": "preflight-key"},
+				"budgets": [
+					{
+						"name": "seat-tokens",
+						"billingMode": "Seat",
+						"limit": {"unit": "Tokens", "amount": 100},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					},
+					{
+						"name": "paid-tokens",
+						"billingMode": "Paid",
+						"limit": {"unit": "Tokens", "amount": 50},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					},
+					{
+						"name": "all-tokens",
+						"billingMode": "All",
+						"limit": {"unit": "Tokens", "amount": 300},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					}
+				]
+			}]
+		}))
+		.unwrap();
+		let authentication = keys.compile().unwrap();
+		let policy = Arc::new(BudgetPolicy::default());
+		policy
+			.initialize(crate::database::DatabasePool::Sqlite(pool))
+			.await
+			.unwrap();
+		policy.register(&authentication, false).unwrap();
+
+		let matched = authentication
+			.users
+			.values()
+			.find_map(|p| p.budgets.clone())
+			.expect("matched budgets");
+
+		let settlement = BudgetSettlement {
+			policy: policy.as_ref().clone(),
+			budgets: matched.clone(),
+		};
+		assert!(settlement.has_blocking_for_mode(crate::llm::CredentialBillingMode::VaultedApiKey));
+		assert!(settlement.has_blocking_for_mode(crate::llm::CredentialBillingMode::SeatPassthrough));
+
+		let mut paid_ctx = LLMContext::from_llm_info(
+			crate::llm::LLMInfo::new(
+				crate::llm::LLMRequest::default(),
+				crate::llm::LLMResponse {
+					total_tokens: Some(60),
+					..Default::default()
+				},
+			),
+			None,
+		);
+		paid_ctx.credential_mode = Some(crate::llm::CredentialBillingMode::VaultedApiKey);
+		settlement.settle_turn(&paid_ctx);
+
+		// Paid exceeded alone: non-seat route blocks immediately; seat-capable route allows seat attempt.
+		assert!(
+			policy
+				.check_route_preflight(&matched, false)
+				.unwrap()
+				.is_some()
+		);
+		assert!(
+			policy
+				.check_route_preflight(&matched, true)
+				.unwrap()
+				.is_none()
+		);
+
+		// Exhaust Seat as well: now both Seat and Paid are exceeded, so seat-capable route blocks early.
+		let mut seat_ctx = LLMContext::from_llm_info(
+			crate::llm::LLMInfo::new(
+				crate::llm::LLMRequest::default(),
+				crate::llm::LLMResponse {
+					total_tokens: Some(110),
+					..Default::default()
+				},
+			),
+			None,
+		);
+		seat_ctx.credential_mode = Some(crate::llm::CredentialBillingMode::SeatPool);
+		settlement.settle_turn(&seat_ctx);
+
+		assert!(
+			policy
+				.check_route_preflight(&matched, true)
+				.unwrap()
+				.is_some()
+		);
+
+		// Exhaust All directly on a fresh key: blocks regardless of can_use_seat.
+		let all_keys: crate::http::apikey::LocalAPIKeys = serde_json::from_value(serde_json::json!({
+			"keys": [{
+				"key": "sk-all-only",
+				"metadata": {"name": "all-only-key"},
+				"budgets": [
+					{
+						"name": "all-tokens",
+						"billingMode": "All",
+						"limit": {"unit": "Tokens", "amount": 20},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					}
+				]
+			}]
+		}))
+		.unwrap();
+		let all_auth = all_keys.compile().unwrap();
+		policy.register(&all_auth, false).unwrap();
+		let all_matched = all_auth
+			.users
+			.values()
+			.find_map(|p| p.budgets.clone())
+			.expect("all matched");
+		let mut small_ctx = LLMContext::from_llm_info(
+			crate::llm::LLMInfo::new(
+				crate::llm::LLMRequest::default(),
+				crate::llm::LLMResponse {
+					total_tokens: Some(25),
+					..Default::default()
+				},
+			),
+			None,
+		);
+		small_ctx.credential_mode = Some(crate::llm::CredentialBillingMode::SeatPassthrough);
+		policy.settle(&all_matched, &small_ctx);
+		assert!(
+			policy
+				.check_route_preflight(&all_matched, false)
+				.unwrap()
+				.is_some()
+		);
+		assert!(
+			policy
+				.check_route_preflight(&all_matched, true)
 				.unwrap()
 				.is_some()
 		);

@@ -1248,6 +1248,7 @@ fn convert_backend_ai_policy(
 			.iter()
 			.map(|(k, v)| (strng::new(k), convert_route_type(*v, diagnostics)))
 			.collect(),
+		allow_responses_websocket: false,
 	};
 
 	// Compile wildcard patterns from model_aliases
