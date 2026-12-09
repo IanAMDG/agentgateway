@@ -879,6 +879,9 @@ impl DropOnLog {
 		cel_exec: &CelLoggingExecutor<'_>,
 		health_policy: &Option<health::Policy>,
 	) -> bool {
+		if !log.upstream_responded && status.is_some() {
+			return false;
+		}
 		if log.credential_mode != llm::CredentialBillingMode::VaultedApiKey
 			&& matches!(
 				status,
@@ -976,6 +979,7 @@ impl DropOnLog {
 					true,
 				)
 				.into(),
+			credential_mode: Some(RichStrng::from(log.credential_mode.as_str())).into(),
 			custom: custom_metric_fields.clone(),
 			route: route_identifier.clone(),
 		})
@@ -1243,6 +1247,8 @@ impl RequestLog {
 			credential_mode: llm::CredentialBillingMode::VaultedApiKey,
 			seat_id: None,
 			spilled_over: false,
+			seat_skipped: false,
+			upstream_responded: false,
 		}
 	}
 
@@ -1305,6 +1311,11 @@ impl RequestLog {
 		cel_exec: &CelLoggingExecutor<'_>,
 		health_policy: &Option<health::Policy>,
 	) {
+		// Gateway-generated rejections never reached the upstream, so leave endpoint health
+		// untouched rather than penalizing or artificially healing shared providers.
+		if !self.upstream_responded && status.is_some() {
+			return;
+		}
 		let unhealthy = DropOnLog::eviction_unhealthy(self, status, cel_exec, health_policy);
 		let (health, eviction_duration, restore_health) = DropOnLog::eviction_decision(
 			health_policy,
@@ -1505,6 +1516,8 @@ pub struct RequestLog {
 	pub credential_mode: llm::CredentialBillingMode,
 	pub seat_id: Option<Strng>,
 	pub spilled_over: bool,
+	pub seat_skipped: bool,
+	pub upstream_responded: bool,
 }
 
 fn request_log_level(error: Option<&str>) -> &'static str {
@@ -1663,11 +1676,10 @@ impl Drop for DropOnLog {
 				.map(|llm_info| LLMContext::from_llm_info(llm_info, Some(log.model_catalog.as_ref())));
 			if let Some(llm_response) = llm_response.as_mut() {
 				llm_response.set_token_timing(log.start.as_instant(), end_time.as_instant());
-				if log.credential_mode != llm::CredentialBillingMode::VaultedApiKey || log.spilled_over {
-					llm_response.credential_mode = Some(log.credential_mode);
-				}
+				llm_response.credential_mode = Some(log.credential_mode);
 				llm_response.seat_id = log.seat_id.clone();
 				llm_response.spilled_over = log.spilled_over;
+				llm_response.seat_skipped = log.seat_skipped;
 			}
 			if let Some(llm_response) = llm_response.as_ref() {
 				for budgets in std::mem::take(&mut log.budgets) {
@@ -2295,6 +2307,20 @@ impl Drop for DropOnLog {
 				(
 					"agw.ai.guardrails",
 					guardrails_json.as_ref().map(json_value_to_value_bag),
+				),
+				(
+					"agw.ai.credential_mode",
+					(log.llm_request.is_some() || llm_response.is_some())
+						.then_some(log.credential_mode.as_str().into()),
+				),
+				("agw.ai.seat_id", log.seat_id.as_ref().map(untrusted)),
+				(
+					"agw.ai.spilled_over",
+					log.spilled_over.then_some(true.into()),
+				),
+				(
+					"agw.ai.seat_skipped",
+					log.seat_skipped.then_some(true.into()),
 				),
 				("retry.attempt", log.retry_attempt.display()),
 				("error", log.error.quoted()),
@@ -3766,6 +3792,7 @@ mod tests {
 		let endpoints = crate::types::loadbalancer::EndpointSet::<()>::new_empty(1);
 		let provider = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let mut log = test_request_log();
+		log.upstream_responded = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.delegated_provider_health_policy = Some(health::Policy {
@@ -3788,6 +3815,7 @@ mod tests {
 		let provider = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let endpoint = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let mut log = test_request_log();
+		log.upstream_responded = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.delegated_provider_health_policy = Some(health::Policy {
@@ -3815,6 +3843,7 @@ mod tests {
 			.finish_request(false, Some(Duration::ZERO), None, None);
 		assert_eq!(provider.consecutive_failures(), 1);
 		let mut log = test_request_log();
+		log.upstream_responded = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.delegated_provider_health_policy = Some(health::Policy {
@@ -3838,6 +3867,7 @@ mod tests {
 		let provider = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let endpoint = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let mut log = test_request_log();
+		log.upstream_responded = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.request_handle = Some(endpoints.start_request("endpoint".into(), &endpoint));
@@ -3874,11 +3904,87 @@ mod tests {
 		);
 
 		let mut log = test_request_log();
+		log.upstream_responded = true;
 		log.status = Some(http::StatusCode::SERVICE_UNAVAILABLE);
 		log.reason = Some(ProxyResponseReason::Upstream);
 		log.request_handle = Some(endpoints.start_request("ep".into(), &info));
 		drop(DropOnLog::from(log));
 		assert_eq!(info.consecutive_failures(), 1);
+	}
+
+	#[test]
+	fn gateway_rejection_releases_endpoint_handle_neutrally() {
+		let endpoints = crate::types::loadbalancer::EndpointSet::<()>::new_empty(1);
+		let info = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
+		// Seed one real upstream failure so we also verify neutral release does not reset it.
+		endpoints.start_request("ep".into(), &info).finish_request(
+			false,
+			Some(Duration::ZERO),
+			None,
+			None,
+		);
+		assert_eq!(info.consecutive_failures(), 1);
+
+		let mut log = test_request_log();
+		log.upstream_responded = false;
+		log.status = Some(http::StatusCode::TOO_MANY_REQUESTS);
+		log.reason = Some(ProxyResponseReason::RateLimit);
+		log.health_policy = Some(health::Policy {
+			unhealthy_expression: Some(Arc::new(
+				Expression::new_strict("response.code >= 400").unwrap(),
+			)),
+			eviction: Some(health::Eviction {
+				consecutive_failures: Some(1),
+				..Default::default()
+			}),
+		});
+		log.request_handle = Some(endpoints.start_request("ep".into(), &info));
+		drop(DropOnLog::from(log));
+		assert_eq!(info.consecutive_failures(), 1);
+		assert_eq!(info.times_ejected(), 0);
+	}
+
+	#[test]
+	fn gen_ai_metrics_include_credential_mode_label() {
+		for mode in [
+			llm::CredentialBillingMode::VaultedApiKey,
+			llm::CredentialBillingMode::SeatPassthrough,
+			llm::CredentialBillingMode::SeatPool,
+		] {
+			let (mut log, registry) = test_request_log_with_registry();
+			let req = metric_test_llm_request();
+			let resp = llm::LLMResponse {
+				input_tokens: Some(10),
+				output_tokens: Some(5),
+				..Default::default()
+			};
+			log.status = Some(http::StatusCode::OK);
+			log.credential_mode = mode;
+			log.llm_request = Some(req.clone());
+			log.llm_response.store(Some(llm::LLMInfo::new(req, resp)));
+
+			drop(DropOnLog::from(log));
+
+			let encoded = encoded_metrics(&registry);
+			let duration = encoded
+				.lines()
+				.find(|line| line.starts_with("gen_ai_server_request_duration_count"))
+				.unwrap();
+			assert!(
+				duration.contains(&format!("credential_mode=\"{}\"", mode.as_str())),
+				"expected credential_mode={} in {duration}",
+				mode.as_str()
+			);
+			let tokens = encoded
+				.lines()
+				.find(|line| line.starts_with("gen_ai_client_token_usage_count"))
+				.unwrap();
+			assert!(
+				tokens.contains(&format!("credential_mode=\"{}\"", mode.as_str())),
+				"expected credential_mode={} in {tokens}",
+				mode.as_str()
+			);
+		}
 	}
 
 	#[test]

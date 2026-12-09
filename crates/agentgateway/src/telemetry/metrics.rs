@@ -142,6 +142,7 @@ pub struct GenAILabels {
 	pub gen_ai_system: DefaultedUnknown<RichStrng>,
 	pub gen_ai_request_model: DefaultedUnknown<RichStrng>,
 	pub gen_ai_response_model: DefaultedUnknown<RichStrng>,
+	pub credential_mode: DefaultedUnknown<RichStrng>,
 
 	#[prometheus(flatten)]
 	pub route: RouteIdentifier,
