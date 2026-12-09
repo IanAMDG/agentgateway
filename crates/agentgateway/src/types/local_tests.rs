@@ -3170,3 +3170,166 @@ frontendPolicies:
 		.expect("a rotation of the root certificate is published")
 		.unwrap();
 }
+
+#[tokio::test]
+async fn ai_backend_rejects_mixed_subscription_passthrough_inherited_from_parent_policies() {
+	// 1. Inline backend-level subscriptionPassthrough paired with an inline vault key in the same group fails.
+	let inline_parent_mixed = r#"
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    - backends:
+      - ai:
+          groups:
+          - providers:
+            - name: seat
+              hostOverride: 127.0.0.1:8080
+              provider:
+                codex: {}
+            - name: vault
+              hostOverride: 127.0.0.1:8081
+              provider:
+                openAI: {}
+              policies:
+                backendAuth:
+                  key: "sk-vault"
+        policies:
+          backendAuth:
+            subscriptionPassthrough: {}
+"#;
+	let err = normalize_test_yaml(inline_parent_mixed).await.unwrap_err();
+	assert!(
+		err
+			.to_string()
+			.contains("cannot mix subscriptionPassthrough"),
+		"unexpected error: {err}"
+	);
+
+	// 2. Targeted Policy attaching subscriptionPassthrough to a named AI backend rejects mixed group.
+	let targeted_backend_mixed = r#"
+backends:
+- name: llm
+  ai:
+    groups:
+    - providers:
+      - name: seat
+        hostOverride: 127.0.0.1:8080
+        provider:
+          codex: {}
+      - name: vault
+        hostOverride: 127.0.0.1:8081
+        provider:
+          openAI: {}
+        policies:
+          backendAuth:
+            key: "sk-vault"
+policies:
+- name:
+    name: sub-auth
+    namespace: ""
+  target:
+    backend:
+      backend:
+        name: llm
+        namespace: ""
+  policy:
+    backendAuth:
+      subscriptionPassthrough: {}
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    - backends:
+      - backend: llm
+"#;
+	let err = normalize_test_yaml(targeted_backend_mixed)
+		.await
+		.unwrap_err();
+	assert!(
+		err
+			.to_string()
+			.contains("cannot mix subscriptionPassthrough"),
+		"unexpected error: {err}"
+	);
+
+	// 3. Route-level backendAuth subscriptionPassthrough paired with mixed provider in one group fails.
+	let route_inherited_mixed = r#"
+backends:
+- name: llm
+  ai:
+    groups:
+    - providers:
+      - name: seat
+        hostOverride: 127.0.0.1:8080
+        provider:
+          codex: {}
+      - name: vault
+        hostOverride: 127.0.0.1:8081
+        provider:
+          openAI: {}
+        policies:
+          backendAuth:
+            key: "sk-vault"
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    - policies:
+        backendAuth:
+          subscriptionPassthrough: {}
+      backends:
+      - backend: llm
+"#;
+	let err = normalize_test_yaml(route_inherited_mixed)
+		.await
+		.unwrap_err();
+	assert!(
+		err
+			.to_string()
+			.contains("cannot mix subscriptionPassthrough"),
+		"unexpected error: {err}"
+	);
+
+	// 4. Separate priority groups (group 0 inherits subscriptionPassthrough, group 1 overrides with vault key) succeed.
+	let separate_groups = r#"
+backends:
+- name: llm
+  ai:
+    groups:
+    - providers:
+      - name: seat
+        hostOverride: 127.0.0.1:8080
+        provider:
+          codex: {}
+    - providers:
+      - name: vault
+        hostOverride: 127.0.0.1:8081
+        provider:
+          openAI: {}
+        policies:
+          backendAuth:
+            key: "sk-vault"
+policies:
+- name:
+    name: sub-auth
+    namespace: ""
+  target:
+    backend:
+      backend:
+        name: llm
+        namespace: ""
+  policy:
+    backendAuth:
+      subscriptionPassthrough: {}
+binds:
+- port: 3000
+  listeners:
+  - routes:
+    - backends:
+      - backend: llm
+"#;
+	normalize_test_yaml(separate_groups)
+		.await
+		.expect("separate priority groups should succeed");
+}

@@ -844,43 +844,10 @@ enum GuardedProxyExit {
 	PolicyViolation,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn guarded_realtime_proxy<C, S>(
-	client: C,
-	server: S,
-	frame_limit: usize,
-	guard: PromptGuard,
-	policy_client: PolicyClient,
-	log: AsyncLog<LLMInfo>,
-	req_headers: ::http::HeaderMap,
-	original: Option<std::sync::Arc<crate::cel::RequestSnapshot>>,
-	guardrail_log: crate::telemetry::log::GuardrailLog,
-) where
-	C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-	guarded_realtime_proxy_with_budgets(
-		client,
-		server,
-		frame_limit,
-		guard,
-		policy_client,
-		log,
-		req_headers,
-		original,
-		guardrail_log,
-		None,
-	)
-	.await;
-}
-
 /// A bidirectional guarded WebSocket proxy for the OpenAI Realtime API with optional
 /// per-turn budget settlement and enforcement.
-#[expect(
-	clippy::too_many_arguments,
-	reason = "matches guarded_realtime_proxy parameter surface during budget rollout"
-)]
-pub async fn guarded_realtime_proxy_with_budgets<C, S>(
+#[allow(clippy::too_many_arguments)]
+pub async fn guarded_realtime_proxy<C, S>(
 	client: C,
 	server: S,
 	frame_limit: usize,
@@ -1860,7 +1827,7 @@ mod tests {
 			request: Vec::new(),
 			response: Vec::new(),
 		};
-		let proxy_task = tokio::spawn(guarded_realtime_proxy_with_budgets(
+		let proxy_task = tokio::spawn(guarded_realtime_proxy(
 			client_proxy,
 			server_proxy,
 			64 * 1024,
@@ -1966,7 +1933,7 @@ mod tests {
 		let pi = crate::test_helpers::proxymock::setup_proxy_test("{}")
 			.unwrap()
 			.pi;
-		let proxy_task = tokio::spawn(guarded_realtime_proxy_with_budgets(
+		let proxy_task = tokio::spawn(guarded_realtime_proxy(
 			client_proxy,
 			server_proxy,
 			128,

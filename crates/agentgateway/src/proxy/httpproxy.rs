@@ -281,7 +281,11 @@ async fn apply_request_policies(
 		.budget
 		.apply_without_response("budget", c, l, req, rp.headers())
 		.await?;
-	check_route_budgets_preflight(l, can_use_seat)?;
+	if let Some(exceeded) = http::budget::check_route_budgets_preflight(&l.budgets, can_use_seat)
+		.map_err(ProxyError::Processing)?
+	{
+		return Err(ProxyError::BudgetExceeded(exceeded));
+	}
 	strip_untrusted_seat_headers(req, subscription_configs);
 
 	pol
@@ -421,7 +425,7 @@ async fn apply_request_policies(
 	Ok(route_retry)
 }
 
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn apply_backend_policies(
 	backend_info: auth::BackendInfo,
 	client: PolicyClient,
@@ -429,6 +433,8 @@ async fn apply_backend_policies(
 	req: &mut Request,
 	log: &mut Option<&mut RequestLog>,
 	rp: &mut ResponsePolicies,
+	strip_headers: &[HeaderName],
+	prev_attempt_was_seat: bool,
 ) -> Result<(), ProxyError> {
 	let BackendPolicies {
 		backend_tls: _,
@@ -478,7 +484,9 @@ async fn apply_backend_policies(
 	};
 	// Strip untrusted client-supplied seat-pooling headers before backend ext_authz runs,
 	// while preserving headers already injected by gateway or route ext_authz.
-	strip_untrusted_seat_headers(req, sub_cfg.map(std::slice::from_ref).unwrap_or(&[]));
+	if let Some(cfg) = sub_cfg {
+		strip_untrusted_seat_headers(req, std::slice::from_ref(cfg));
+	}
 
 	// Ext auth has no response-side
 	let _ = ext_authz
@@ -488,7 +496,17 @@ async fn apply_backend_policies(
 	if let Some(cfg) = sub_cfg
 		&& auth::is_pool_exhausted(req, cfg)
 	{
-		return Err(ProxyError::NoHealthyEndpoints);
+		log.add(|l| l.credential_mode = llm::CredentialBillingMode::SeatPool);
+		return Err(ProxyError::SeatPoolExhausted);
+	}
+	if sub_cfg.is_none() {
+		for header in strip_headers {
+			req.headers_mut().remove(header);
+		}
+		if prev_attempt_was_seat {
+			req.headers_mut().remove(::http::header::AUTHORIZATION);
+			req.headers_mut().remove("x-api-key");
+		}
 	}
 
 	if let Some(auth) = backend_auth {
@@ -1148,22 +1166,49 @@ impl HTTPProxy {
 				.snapshot_on_err(log, &mut req)?;
 		}
 
-		let (can_use_seat, subscription_configs) = match selected_backend.as_ref() {
-			Ok(Some(selected)) => {
-				let binds = self.inputs.stores.read_binds();
-				let configs = match &selected.backend.backend {
-					Backend::AI(n, ai) => collect_subscription_auth_configs(ai, &binds, n),
-					_ => Vec::new(),
-				};
-				let can_use_seat = match &selected.backend.backend {
-					Backend::AI(n, ai) => ai.has_subscription_passthrough(&binds, n),
-					Backend::LLMRouter(_, _) => true,
-					_ => false,
-				};
-				(can_use_seat, configs)
-			},
-			_ => (false, Vec::new()),
+		let (can_use_seat, subscription_configs, excluded_cache_headers) = {
+			let binds = self.inputs.stores.read_binds();
+			let (can_use_seat, subscription_configs) = match selected_backend.as_ref() {
+				Ok(Some(selected)) => {
+					let parent_backend_policies = matches!(
+						&selected.backend.backend,
+						Backend::AI(_, _) | Backend::LLMRouter(_, _)
+					)
+					.then(|| {
+						binds.backend_policies(
+							selected.backend.backend.target_ref(),
+							&[&selected.backend.inline_policies, &selected.inline_policies],
+							Some(route_path.clone()),
+						)
+					});
+					let parent_auth = parent_backend_policies
+						.as_ref()
+						.and_then(|p| p.backend_auth.as_ref());
+					match &selected.backend.backend {
+						Backend::AI(n, ai) => (
+							ai.has_subscription_passthrough_with_parent(&binds, n, parent_auth),
+							ai.subscription_auth_configs_with_parent(&binds, n, parent_auth),
+						),
+						Backend::LLMRouter(_, router) => {
+							router.subscription_capabilities_with_parent(&binds, parent_auth)
+						},
+						_ => (false, Vec::new()),
+					}
+				},
+				_ => (false, Vec::new()),
+			};
+			let mut all_configs = binds.all_subscription_passthrough_configs();
+			all_configs.extend(subscription_configs.iter().cloned());
+			let excluded = collect_subscription_cache_excluded_headers(&all_configs);
+			(can_use_seat, subscription_configs, excluded)
 		};
+		if !excluded_cache_headers.is_empty() {
+			req
+				.extensions_mut()
+				.insert(http::ext_authz::SubscriptionCacheExcludedHeaders(Arc::new(
+					excluded_cache_headers,
+				)));
+		}
 		mark_subscription_sensitive_headers(
 			&mut req,
 			&self.inputs.cfg.sensitive_headers,
@@ -1255,6 +1300,13 @@ impl HTTPProxy {
 		// the LLM path must not re-run conditions against the provider-specific rewritten request.
 		let mut llm_request_policies = std::mem::take(&mut response_policies.llm_request_policies);
 		llm_request_policies.llm = route_llm;
+		llm_request_policies.has_llm_authorization = route_policies.authorization.iter().any(|pol| {
+			pol
+				.condition
+				.as_deref()
+				.is_some_and(expression_references_llm)
+				|| pol.pol.expressions().any(expression_references_llm)
+		});
 		let llm_request_policies = Arc::new(llm_request_policies);
 
 		let max_retries = if substrate_default_retry {
@@ -1482,6 +1534,8 @@ impl HTTPProxy {
 				req,
 				&mut maybe_log,
 				response_policies,
+				&[],
+				false,
 			)
 			.await?;
 		}
@@ -1894,6 +1948,7 @@ async fn handle_upgrade(
 					guard_context.req_headers,
 					guard_context.request_snapshot,
 					guardrails,
+					session_budgets,
 				)
 				.await;
 				return;
@@ -2481,69 +2536,39 @@ fn check_request_budgets(
 	Ok(())
 }
 
-fn check_route_budgets_preflight(log: &RequestLog, can_use_seat: bool) -> Result<(), ProxyError> {
-	let mut paid_exceeded: Option<http::budget::BudgetExceeded> = None;
-	let mut seat_exceeded: Option<http::budget::BudgetExceeded> = None;
-	for budget in &log.budgets {
-		if let Some(exceeded) = budget
-			.check_for_mode(llm::CredentialBillingMode::VaultedApiKey)
-			.map_err(ProxyError::Processing)?
-			&& paid_exceeded.is_none()
-		{
-			paid_exceeded = Some(exceeded);
+fn collect_subscription_cache_excluded_headers(
+	configs: &[auth::SubscriptionPassthroughAuth],
+) -> Vec<HeaderName> {
+	let mut headers = Vec::new();
+	let mut push_unique = |name: &HeaderName| {
+		if !headers.contains(name) {
+			headers.push(name.clone());
 		}
-		if can_use_seat
-			&& let Some(exceeded) = budget
-				.check_for_mode(llm::CredentialBillingMode::SeatPassthrough)
-				.map_err(ProxyError::Processing)?
-			&& seat_exceeded.is_none()
-		{
-			seat_exceeded = Some(exceeded);
+	};
+	for cfg in configs {
+		push_unique(&cfg.source_header);
+		if let Some(header) = &cfg.pool_mode_header {
+			push_unique(header);
+		}
+		if let Some(header) = &cfg.seat_id_header {
+			push_unique(header);
 		}
 	}
-	if !can_use_seat {
-		if let Some(exceeded) = paid_exceeded {
-			return Err(ProxyError::BudgetExceeded(exceeded));
-		}
-		return Ok(());
-	}
-	if let (Some(seat), Some(paid)) = (seat_exceeded, paid_exceeded) {
-		let retry_after = match (seat.retry_after, paid.retry_after) {
-			(Some(a), Some(b)) => Some(a.min(b)),
-			(Some(a), None) | (None, Some(a)) => Some(a),
-			(None, None) => None,
-		};
-		return Err(ProxyError::BudgetExceeded(http::budget::BudgetExceeded {
-			retry_after,
-		}));
-	}
-	Ok(())
+	headers
 }
 
-fn collect_subscription_auth_configs(
-	ai: &llm::AIBackend,
-	binds: &store::BindStore,
-	backend_name: &ResourceName,
-) -> Vec<auth::SubscriptionPassthroughAuth> {
-	let mut configs = Vec::new();
-	ai.providers.any(|provider| {
-		let sub_backend_name = BackendTargetRef::Backend {
-			name: backend_name.name.as_ref(),
-			namespace: backend_name.namespace.as_ref(),
-			section: Some(provider.name.as_ref()),
-			kind: backend_name.kind.as_deref(),
-		};
-		let policies = binds.sub_backend_policies(sub_backend_name, Some(&provider.inline_policies));
-		if let Some(auth::BackendAuth {
-			kind: Some(auth::BackendAuthKind::SubscriptionPassthrough(cfg)),
-			..
-		}) = policies.backend_auth
-		{
-			configs.push(*cfg);
-		}
-		false
-	});
-	configs
+fn expression_references_llm(expr: &cel::Expression) -> bool {
+	let attrs = expr.attributes();
+	attrs.contains(crate::cel::Attributes::Llm)
+		|| attrs.contains(crate::cel::Attributes::LlmCompletion)
+		|| attrs.contains(crate::cel::Attributes::LlmToolCalls)
+}
+
+fn map_llm_setup_error(err: anyhow::Error) -> ProxyError {
+	match err.downcast::<llm::AIError>() {
+		Ok(ai_err) => ProxyError::AIRequest(ai_err),
+		Err(err) => ProxyError::Processing(err),
+	}
 }
 
 fn mark_subscription_sensitive_headers(
@@ -2637,41 +2662,23 @@ fn collect_pool_exhausted_providers(
 	exhausted
 }
 
-fn strip_non_subscription_headers(
-	req: &mut Request,
-	backend: &Backend,
-	binds: &store::BindStore,
-	prev_attempt_was_seat: bool,
-) {
-	if let Backend::AI(n, ai) = backend {
-		for header in ai.subscription_strip_headers(binds, n) {
-			req.headers_mut().remove(&header);
-		}
-	} else if prev_attempt_was_seat {
-		for header in [
-			auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
-			auth::DEFAULT_GATEWAY_KEY_HEADER_STR,
-			llm::codex::ACCOUNT_ID_HEADER_STR,
-			auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
-			auth::DEFAULT_SEAT_ID_HEADER_STR,
-		] {
-			req.headers_mut().remove(header);
-		}
-	}
-	if prev_attempt_was_seat {
-		req.headers_mut().remove(::http::header::AUTHORIZATION);
-		req.headers_mut().remove("x-api-key");
-	}
-}
-
 fn responses_websocket_allowed(
 	llm_request_policies: &store::LLMRequestPolicies,
 	req: &Request,
+	provider: &llm::AIProvider,
+	has_ext_proc: bool,
+	backend_authorization: Option<&http::authorization::HTTPAuthorizationSet>,
 ) -> bool {
 	let Some(llm_policy) = llm_request_policies.llm.as_deref() else {
 		return false;
 	};
-	if !llm_policy.allow_responses_websocket || llm_policy.requires_request_inspection() {
+	if !llm_policy.allows_responses_websocket()
+		|| llm_policy.requires_request_inspection()
+		|| provider.override_model().is_some()
+		|| has_ext_proc
+		|| llm_request_policies.has_llm_authorization
+		|| backend_authorization.is_some_and(|authz| authz.expressions().any(expression_references_llm))
+	{
 		return false;
 	}
 	if req
@@ -3084,7 +3091,11 @@ async fn make_backend_call(
 		backend
 	};
 	if let Backend::AI(n, ai) = backend {
-		let configs = collect_subscription_auth_configs(ai, &inputs.stores.read_binds(), n);
+		let configs = ai.subscription_auth_configs_with_parent(
+			&inputs.stores.read_binds(),
+			n,
+			base_policies.backend_auth.as_ref(),
+		);
 		mark_subscription_sensitive_headers(&mut req, &inputs.cfg.sensitive_headers, &configs);
 	}
 
@@ -3148,6 +3159,7 @@ async fn make_backend_call(
 		}
 	});
 
+	let parent_backend_auth = policies.backend_auth.clone();
 	let mut skipped_for_pool_exhausted = false;
 	let (mut backend_call, mut maybe_inference) = match backend {
 		Backend::AI(n, ai) => {
@@ -3419,32 +3431,57 @@ async fn make_backend_call(
 	);
 	// Apply auth before LLM request setup, so the providers can assume auth is in standardized header
 	// Apply auth as early as possible so any ext_proc or transformations won't be repeated on retries in case it fails.
-	let is_subscription_auth = matches!(
-		backend_call
-			.backend_policies
-			.backend_auth
-			.as_ref()
-			.and_then(|a| a.kind.as_ref()),
-		Some(auth::BackendAuthKind::SubscriptionPassthrough(_))
-	);
-	if !is_subscription_auth {
+	let sub_cfg = match backend_call
+		.backend_policies
+		.backend_auth
+		.as_ref()
+		.and_then(|a| a.kind.as_ref())
+	{
+		Some(auth::BackendAuthKind::SubscriptionPassthrough(cfg)) => Some(cfg.as_ref()),
+		_ => None,
+	};
+	let (strip_headers, excluded_cache_headers) = {
 		let binds = inputs.stores.read_binds();
-		strip_non_subscription_headers(&mut req, backend, &binds, prev_attempt_was_seat);
-		let has_sub = match backend {
-			Backend::AI(n, ai) => ai.has_subscription_passthrough(&binds, n),
-			_ => false,
+		let mut local_configs = match backend {
+			Backend::AI(n, ai) => {
+				ai.subscription_auth_configs_with_parent(&binds, n, parent_backend_auth.as_ref())
+			},
+			_ => Vec::new(),
 		};
-		drop(binds);
-		if prev_attempt_was_seat {
-			log.add(|l| l.spilled_over = true);
-		} else if has_sub {
-			log.add(|l| {
-				l.seat_skipped = true;
-				if skipped_for_pool_exhausted {
-					l.spilled_over = true;
-				}
-			});
+		if let Some(cfg) = sub_cfg {
+			local_configs.push(cfg.clone());
 		}
+		if sub_cfg.is_none() {
+			let has_sub = match backend {
+				Backend::AI(n, ai) => {
+					ai.has_subscription_passthrough_with_parent(&binds, n, parent_backend_auth.as_ref())
+				},
+				_ => false,
+			};
+			if prev_attempt_was_seat {
+				log.add(|l| l.spilled_over = true);
+			} else if has_sub {
+				log.add(|l| {
+					l.seat_skipped = true;
+					if skipped_for_pool_exhausted {
+						l.spilled_over = true;
+					}
+				});
+			}
+		}
+		let strip_headers =
+			binds.subscription_strip_headers_for_request(&local_configs, prev_attempt_was_seat);
+		let mut all_configs = binds.all_subscription_passthrough_configs();
+		all_configs.extend(local_configs);
+		let excluded = collect_subscription_cache_excluded_headers(&all_configs);
+		(strip_headers, excluded)
+	};
+	if !excluded_cache_headers.is_empty() {
+		req
+			.extensions_mut()
+			.insert(http::ext_authz::SubscriptionCacheExcludedHeaders(Arc::new(
+				excluded_cache_headers,
+			)));
 	}
 	let backend_info = auth::BackendInfo {
 		target: backend.target(),
@@ -3458,6 +3495,8 @@ async fn make_backend_call(
 		&mut req,
 		&mut log,
 		response_policies,
+		&strip_headers,
+		prev_attempt_was_seat,
 	)
 	.await?;
 	let resolved_credential_mode = log
@@ -3538,7 +3577,19 @@ async fn make_backend_call(
 					|| (route_type == RouteType::Detect && req.uri().path().ends_with("/responses")));
 			match route_type {
 				_ if responses_ws => {
-					if !responses_websocket_allowed(&llm_request_policies, &req) {
+					let has_ext_proc =
+						response_policies.ext_proc.is_some() || response_policies.gateway_ext_proc.is_some();
+					if !responses_websocket_allowed(
+						&llm_request_policies,
+						&req,
+						&llm.provider,
+						has_ext_proc,
+						backend_call
+							.backend_policies
+							.authorization
+							.as_ref()
+							.map(Arc::as_ref),
+					) {
 						return Err(ProxyError::direct_response_from(
 							ProxyResponseReason::InvalidRequest,
 							responses_websocket_not_supported_response(),
@@ -3559,7 +3610,7 @@ async fn make_backend_call(
 							Some(&mut backend_call.target),
 							Some(inputs.model_catalog.as_handle()),
 						)
-						.map_err(ProxyError::Processing)?;
+						.map_err(map_llm_setup_error)?;
 					let query_model = http::as_url(req.uri())
 						.map_err(ProxyError::Processing)?
 						.query_pairs()
@@ -3651,7 +3702,7 @@ async fn make_backend_call(
 							Some(&mut backend_call.target),
 							Some(inputs.model_catalog.as_handle()),
 						)
-						.map_err(ProxyError::Processing)?;
+						.map_err(map_llm_setup_error)?;
 
 					// Apply all policies (rate limits, prompt guards, enrichment)
 					// count_tokens skips policies (no tokens generated, no prompts to manipulate)
@@ -3703,7 +3754,7 @@ async fn make_backend_call(
 							Some(&mut backend_call.target),
 							Some(inputs.model_catalog.as_handle()),
 						)
-						.map_err(ProxyError::Processing)?;
+						.map_err(map_llm_setup_error)?;
 					if route_type == RouteType::Realtime {
 						req
 							.headers_mut()
@@ -4524,6 +4575,11 @@ fn finalize_attempt_for_retry(
 			http::outlierdetection::retry_after(resp.status(), resp.headers()),
 			log.cel.cel_context.maybe_snapshot_response(resp),
 		),
+		Err(SnapshottedProxyError(ProxyError::SeatPoolExhausted)) => (
+			Some(ProxyError::SeatPoolExhausted.http_status()),
+			None,
+			None,
+		),
 		Err(SnapshottedProxyError(_)) => (None, None, None),
 	};
 	let end_time = agent_core::Timestamp::now();
@@ -4579,7 +4635,7 @@ mod tests {
 	use std::net::SocketAddr;
 	use std::sync::Arc;
 
-	use ::http::Method;
+	use ::http::{HeaderName, HeaderValue, Method, StatusCode};
 	use serde_json::json;
 	use wiremock::{Mock, ResponseTemplate};
 
@@ -4588,6 +4644,7 @@ mod tests {
 		evaluate_dynamic_backend_target, hop_by_hop_headers, resolved_workload_target_hostname,
 		select_service_target_port, spiffe_backend_alpns,
 	};
+	use crate::strng;
 
 	#[test]
 	fn dynamic_backend_target_expression_rejects_unix_socket() {
@@ -5263,6 +5320,1509 @@ mod tests {
 				.count(),
 			1
 		);
+	}
+
+	fn ok_responses_payload(id: &str) -> serde_json::Value {
+		json!({
+			"id": id,
+			"object": "response",
+			"model": "gpt-5",
+			"status": "completed",
+			"output": [{
+				"type": "message",
+				"id": "msg_1",
+				"role": "assistant",
+				"status": "completed",
+				"content": [{"type": "output_text", "text": "ok", "annotations": []}]
+			}],
+			"usage": {
+				"input_tokens": 10,
+				"input_tokens_details": {"cached_tokens": 0},
+				"output_tokens": 5,
+				"output_tokens_details": {"reasoning_tokens": 0},
+				"total_tokens": 15
+			}
+		})
+	}
+
+	fn build_http_ext_authz(
+		addr: SocketAddr,
+		include_response_headers: &[&str],
+	) -> crate::http::ext_authz::ExtAuthz {
+		let mut ext_authz: crate::http::ext_authz::ExtAuthz = serde_json::from_value(json!({
+			"host": format!("127.0.0.1:{}", addr.port()),
+			"protocol": {
+				"http": {
+					"path": "\"/authorize\"",
+					"includeResponseHeaders": include_response_headers
+				}
+			}
+		}))
+		.unwrap();
+		ext_authz.target = crate::types::agent::SimpleBackendReferenceWithPolicies {
+			target: Arc::new(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{addr}"),
+			)),
+			policies: Default::default(),
+		}
+		.into();
+		ext_authz
+	}
+
+	fn telemetry_header_transformation() -> crate::http::transformation_cel::Transformation {
+		serde_json::from_value(json!({
+			"response": {
+				"set": {
+					"x-llm-credential-mode": "llm.credentialMode",
+					"x-llm-seat-skipped": "string(llm.seatSkipped)",
+					"x-llm-spilled-over": "string(llm.spilledOver)",
+				}
+			}
+		}))
+		.unwrap()
+	}
+
+	fn ws_upgrade_request(uri: &str) -> ::http::Request<crate::http::Body> {
+		::http::Request::builder()
+			.method(Method::GET)
+			.uri(uri)
+			.header(::http::header::CONNECTION, "Upgrade")
+			.header(::http::header::UPGRADE, "websocket")
+			.header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+			.header("sec-websocket-version", "13")
+			.header("x-gateway-key", "gw-secret")
+			.body(crate::http::Body::empty())
+			.unwrap()
+	}
+
+	#[tokio::test]
+	async fn guarded_realtime_websocket_enforces_streaming_guard_and_blocking_budget() {
+		use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+		use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder};
+
+		use crate::http::apikey::LocalAPIKeys;
+		use crate::http::auth::{AuthorizationLocation, BackendAuth, BackendAuthKind};
+		use crate::store::RequestPolicy;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let pool =
+			crate::database::DatabasePool::connect_with_max_connections("sqlite::memory:", Some(1))
+				.await
+				.unwrap();
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			let (stream, _) = listener.accept().await.unwrap();
+			let mut reader = BufReader::new(stream);
+			loop {
+				let mut line = String::new();
+				reader.read_line(&mut line).await.unwrap();
+				if line == "\r\n" || line.is_empty() {
+					break;
+				}
+			}
+			let mut inner = reader.into_inner();
+			let handshake = concat!(
+				"HTTP/1.1 101 Switching Protocols\r\n",
+				"Upgrade: websocket\r\n",
+				"Connection: Upgrade\r\n",
+				"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+			);
+			inner.write_all(handshake.as_bytes()).await.unwrap();
+
+			async fn send_server_text(inner: &mut tokio::net::TcpStream, payload: &[u8]) {
+				let mut encoder = WebsocketFrameEncoder::new();
+				let header = encoder.start_frame(&FrameInfo {
+					opcode: Opcode::Text,
+					payload_length: payload.len() as u64,
+					mask: None,
+					fin: true,
+					reserved: 0,
+				});
+				let mut frame = header.to_vec();
+				frame.extend_from_slice(payload);
+				inner.write_all(&frame).await.unwrap();
+				inner.flush().await.unwrap();
+			}
+
+			let mut buf = [0u8; 256];
+			let _ = inner.read(&mut buf).await.unwrap();
+			send_server_text(
+				&mut inner,
+				br#"{"type":"response.done","event_id":"evt_1","response":{"id":"rt_1","object":"realtime.response","status":"completed","output":[],"usage":{"input_tokens":40,"output_tokens":20,"total_tokens":60}}}"#,
+			)
+			.await;
+
+			let _ = inner.read(&mut buf).await;
+			send_server_text(
+				&mut inner,
+				br#"{"type":"response.done","event_id":"evt_2","response":{"id":"rt_2","object":"realtime.response","status":"completed","output":[],"usage":{"input_tokens":30,"output_tokens":25,"total_tokens":55}}}"#,
+			)
+			.await;
+			let _ = inner.shutdown().await;
+		});
+
+		let keys: LocalAPIKeys = serde_json::from_value(json!({
+			"keys": [{
+				"key": "gw-secret",
+				"metadata": {"name": "rt-tenant"},
+				"budgets": [{
+					"name": "rt-paid-tokens",
+					"billingMode": "Paid",
+					"limit": {"unit": "Tokens", "amount": 100},
+					"window": {"rolling": "1h"},
+					"onBudgetExceeded": "Block"
+				}]
+			}],
+			"mode": "strict"
+		}))
+		.unwrap();
+		let mut api_auth = keys.compile().unwrap();
+		api_auth.location = AuthorizationLocation::Header {
+			name: HeaderName::from_static("x-gateway-key"),
+			prefix: None,
+		};
+
+		let config = crate::config::parse_config("{}".to_string(), None).unwrap();
+		config.budget_policy.initialize(pool).await.unwrap();
+		config.budget_policy.register(&api_auth, false).unwrap();
+
+		let provider = llm::NamedAIProvider {
+			name: "openai-rt".into(),
+			provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+				model_override: None,
+				moderation: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{addr}"),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(
+				crate::http::auth::BackendAuth::new(BackendAuthKind::Key {
+					value: secrecy::SecretString::from("sk-vault-rt".to_owned()).into(),
+					location: None,
+				}),
+			)],
+		};
+		let providers =
+			crate::types::loadbalancer::EndpointSet::new(vec![vec![("openai-rt".into(), provider)]]);
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![
+			TrafficPolicy::APIKey(RequestPolicy::single(api_auth)),
+			TrafficPolicy::Budget(RequestPolicy::single(config.budget_policy.as_ref().clone())),
+			TrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({
+					"routes": { "/v1/realtime": "realtime" },
+					"promptGuard": {
+						"streaming": "Enabled",
+						"request": [{
+							"regex": { "action": "reject", "rules": [{ "pattern": "forbidden" }] }
+						}]
+					}
+				}))
+				.unwrap(),
+			)),
+		];
+
+		let _ = BackendAuth::default();
+		let _ = EndpointSet::<llm::NamedAIProvider>::default();
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(addr)
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(
+				Backend::AI(
+					ResourceName::new("llm".into(), "".into()),
+					llm::AIBackend::new(providers),
+				)
+				.into(),
+			)
+			.with_route(route);
+
+		let client = t.serve_http(proxymock::BIND_KEY);
+		let mut res = client
+			.request(ws_upgrade_request(
+				"http://lo/v1/realtime?model=gpt-realtime",
+			))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+		let upgraded = hyper::upgrade::on(&mut res).await.unwrap();
+		let mut io = hyper_util::rt::TokioIo::new(upgraded);
+		async fn write_client_frame(
+			io: &mut hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
+			payload: &[u8],
+		) {
+			let mut encoder = WebsocketFrameEncoder::new();
+			let header = encoder.start_frame(&FrameInfo {
+				opcode: Opcode::Text,
+				payload_length: payload.len() as u64,
+				mask: Some([1, 2, 3, 4]),
+				fin: true,
+				reserved: 0,
+			});
+			let mut masked = payload.to_vec();
+			encoder.transform_frame_payload(&mut masked);
+			let mut frame = header.to_vec();
+			frame.extend_from_slice(&masked);
+			io.write_all(&frame).await.unwrap();
+			io.flush().await.unwrap();
+		}
+
+		write_client_frame(&mut io, br#"{"type":"response.create","turn":1}"#).await;
+		let mut buf = [0u8; 512];
+		let n = io.read(&mut buf).await.unwrap();
+		assert!(String::from_utf8_lossy(&buf[..n]).contains("rt_1"));
+
+		write_client_frame(&mut io, br#"{"type":"response.create","turn":2}"#).await;
+		let mut rest = Vec::new();
+		let _ = io.read_to_end(&mut rest).await;
+		let close_pos = rest
+			.windows(4)
+			.position(|w| w[0] == 0x88 && w[2..4] == 1008u16.to_be_bytes())
+			.expect("expected 1008 close frame after exceeding budget");
+		let payload_len = (rest[close_pos + 1] & 0x7f) as usize;
+		assert_eq!(
+			std::str::from_utf8(&rest[close_pos + 4..close_pos + 2 + payload_len]).unwrap(),
+			"budget exceeded"
+		);
+
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		let status = config.budget_policy.status(Some("rt-tenant")).unwrap();
+		assert_eq!(status.budgets[0].usage.used, "115");
+		assert!(status.budgets[0].usage.exceeded);
+	}
+
+	#[tokio::test]
+	async fn backend_ext_authz_429_spillover_strips_pooled_headers_before_vault() {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{
+			BackendAuth, BackendAuthKind, DEFAULT_CREDENTIAL_MODE_HEADER_STR, DEFAULT_SEAT_ID_HEADER_STR,
+			DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+		};
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::store::RequestPolicy;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let seat_upstream = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::method("POST"))
+			.and(wiremock::matchers::path("/backend-api/codex/responses"))
+			.respond_with(ResponseTemplate::new(429).set_body_string("seat busy"))
+			.mount(&seat_upstream)
+			.await;
+
+		let vault_upstream = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::method("POST"))
+			.and(wiremock::matchers::path("/v1/responses"))
+			.respond_with(ResponseTemplate::new(200).set_body_json(ok_responses_payload("resp_vault")))
+			.mount(&vault_upstream)
+			.await;
+
+		let ext_authz_server = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::any())
+			.respond_with(
+				ResponseTemplate::new(200)
+					.insert_header(DEFAULT_UPSTREAM_AUTH_HEADER_STR, "Bearer eyJ-backend-pool")
+					.insert_header(DEFAULT_CREDENTIAL_MODE_HEADER_STR, "seat_pool")
+					.insert_header(DEFAULT_SEAT_ID_HEADER_STR, "seat-backend-7")
+					.insert_header(llm::codex::ACCOUNT_ID_HEADER_STR, "acct-backend-ext"),
+			)
+			.mount(&ext_authz_server)
+			.await;
+
+		let ext_authz = build_http_ext_authz(
+			*ext_authz_server.address(),
+			&[
+				DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+				DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+				DEFAULT_SEAT_ID_HEADER_STR,
+				llm::codex::ACCOUNT_ID_HEADER_STR,
+			],
+		);
+
+		let seat_provider = llm::NamedAIProvider {
+			name: "codex-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider {
+				model_override: None,
+				account_id_override: None,
+				default_account_id: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", seat_upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![
+				BackendTrafficPolicy::ExtAuthz(Arc::new(ext_authz.clone())),
+				BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+					BackendAuthKind::SubscriptionPassthrough(Box::default()),
+				)),
+			],
+		};
+		let vault_provider = llm::NamedAIProvider {
+			name: "openai-vault".into(),
+			provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+				model_override: None,
+				moderation: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", vault_upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![
+				BackendTrafficPolicy::ExtAuthz(Arc::new(ext_authz)),
+				BackendTrafficPolicy::BackendAuth(BackendAuth::new(BackendAuthKind::Key {
+					value: SecretString::from("sk-vault-openai".to_owned()).into(),
+					location: None,
+				})),
+			],
+		};
+		let providers = EndpointSet::new(vec![
+			vec![("codex-seat".into(), seat_provider)],
+			vec![("openai-vault".into(), vault_provider)],
+		]);
+		let seat_info = providers
+			.find_endpoint(|p, info| (p.name.as_str() == "codex-seat").then(|| info.clone()))
+			.unwrap();
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![
+			TrafficPolicy::Retry(crate::http::retry::Policy {
+				attempts: 1,
+				backoff: None,
+				codes: Box::new([StatusCode::TOO_MANY_REQUESTS]),
+				precondition: None,
+				condition: None,
+			}),
+			TrafficPolicy::Transformation(RequestPolicy::single(telemetry_header_transformation())),
+			TrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+			)),
+		];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*seat_upstream.address())
+			.with_backend(*vault_upstream.address())
+			.with_backend(*ext_authz_server.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(
+				Backend::AI(
+					ResourceName::new("llm".into(), "".into()),
+					llm::AIBackend::new(providers),
+				)
+				.into(),
+			)
+			.with_route(route);
+
+		let res = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([
+				(
+					::http::header::CONTENT_TYPE,
+					HeaderValue::from_static("application/json"),
+				),
+				(
+					HeaderName::from_static("x-gateway-key"),
+					HeaderValue::from_static("gw-secret"),
+				),
+			]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"spillover","stream":false}"#.to_vec(),
+			))
+			.send(t.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+
+		assert_eq!(res.status(), 200);
+		assert_eq!(
+			res
+				.headers()
+				.get("x-llm-spilled-over")
+				.and_then(|v| v.to_str().ok()),
+			Some("true")
+		);
+		assert_eq!(seat_info.times_ejected(), 0);
+		assert_eq!(seat_upstream.received_requests().await.unwrap().len(), 1);
+
+		let vault_reqs = vault_upstream.received_requests().await.unwrap();
+		assert_eq!(vault_reqs.len(), 1);
+		assert_eq!(
+			vault_reqs[0]
+				.headers
+				.get("authorization")
+				.and_then(|v| v.to_str().ok()),
+			Some("Bearer sk-vault-openai")
+		);
+		for stripped in [
+			DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+			"x-gateway-key",
+			llm::codex::ACCOUNT_ID_HEADER_STR,
+			DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			DEFAULT_SEAT_ID_HEADER_STR,
+		] {
+			assert!(
+				vault_reqs[0].headers.get(stripped).is_none(),
+				"vault upstream unexpectedly received {stripped}"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn backend_ext_authz_pool_exhausted_retries_to_vault_without_evicting_seat() {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{BackendAuth, BackendAuthKind, DEFAULT_CREDENTIAL_MODE_HEADER_STR};
+		use crate::http::health;
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::store::RequestPolicy;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let seat_upstream = wiremock::MockServer::start().await;
+		let vault_upstream = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::method("POST"))
+			.and(wiremock::matchers::path("/v1/responses"))
+			.respond_with(ResponseTemplate::new(200).set_body_json(ok_responses_payload("resp_vault")))
+			.mount(&vault_upstream)
+			.await;
+
+		let ext_authz_server = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::any())
+			.respond_with(
+				ResponseTemplate::new(200)
+					.insert_header(DEFAULT_CREDENTIAL_MODE_HEADER_STR, "pool_exhausted"),
+			)
+			.mount(&ext_authz_server)
+			.await;
+		let ext_authz = build_http_ext_authz(
+			*ext_authz_server.address(),
+			&[DEFAULT_CREDENTIAL_MODE_HEADER_STR],
+		);
+
+		let seat_provider = llm::NamedAIProvider {
+			name: "codex-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider {
+				model_override: None,
+				account_id_override: None,
+				default_account_id: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", seat_upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![
+				BackendTrafficPolicy::ExtAuthz(Arc::new(ext_authz)),
+				BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+					BackendAuthKind::SubscriptionPassthrough(Box::default()),
+				)),
+			],
+		};
+		let vault_provider = llm::NamedAIProvider {
+			name: "openai-vault".into(),
+			provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+				model_override: None,
+				moderation: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", vault_upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::Key {
+					value: SecretString::from("sk-vault-openai".to_owned()).into(),
+					location: None,
+				},
+			))],
+		};
+		let providers = EndpointSet::new(vec![
+			vec![("codex-seat".into(), seat_provider)],
+			vec![("openai-vault".into(), vault_provider)],
+		]);
+		let seat_info = providers
+			.find_endpoint(|p, info| (p.name.as_str() == "codex-seat").then(|| info.clone()))
+			.unwrap();
+		let mut ai_backend = llm::AIBackend::new(providers);
+		ai_backend.default_health = Some(health::Policy {
+			unhealthy_expression: None,
+			eviction: Some(health::Eviction {
+				consecutive_failures: Some(1),
+				..Default::default()
+			}),
+		});
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![
+			TrafficPolicy::Retry(crate::http::retry::Policy {
+				attempts: 1,
+				backoff: None,
+				codes: Box::new([StatusCode::TOO_MANY_REQUESTS]),
+				precondition: None,
+				condition: None,
+			}),
+			TrafficPolicy::Transformation(RequestPolicy::single(telemetry_header_transformation())),
+			TrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+			)),
+		];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*seat_upstream.address())
+			.with_backend(*vault_upstream.address())
+			.with_backend(*ext_authz_server.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(Backend::AI(ResourceName::new("llm".into(), "".into()), ai_backend).into())
+			.with_route(route);
+
+		let req_body = br#"{"model":"gpt-5","input":"replayed body","stream":false}"#;
+		let res = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([(
+				::http::header::CONTENT_TYPE,
+				HeaderValue::from_static("application/json"),
+			)]))
+			.body(crate::http::Body::from(req_body.to_vec()))
+			.send(t.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+
+		assert_eq!(res.status(), 200);
+		assert_eq!(
+			res
+				.headers()
+				.get("x-llm-spilled-over")
+				.and_then(|v| v.to_str().ok()),
+			Some("true")
+		);
+		assert_eq!(seat_upstream.received_requests().await.unwrap().len(), 0);
+		assert_eq!(seat_info.times_ejected(), 0);
+		assert_eq!(seat_info.consecutive_failures(), 0);
+
+		let vault_reqs = vault_upstream.received_requests().await.unwrap();
+		assert_eq!(vault_reqs.len(), 1);
+		let parsed: serde_json::Value = serde_json::from_slice(&vault_reqs[0].body).unwrap();
+		assert_eq!(parsed["input"], "replayed body");
+		assert_eq!(
+			vault_reqs[0]
+				.headers
+				.get("authorization")
+				.and_then(|v| v.to_str().ok()),
+			Some("Bearer sk-vault-openai")
+		);
+	}
+
+	#[tokio::test]
+	async fn backend_ext_authz_429_does_not_evict_seat_provider() {
+		use crate::http::auth::{BackendAuth, BackendAuthKind};
+		use crate::http::health;
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let seat_upstream = wiremock::MockServer::start().await;
+		let ext_authz_server = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::any())
+			.respond_with(ResponseTemplate::new(429).set_body_string("authz rate limited"))
+			.mount(&ext_authz_server)
+			.await;
+		let ext_authz = build_http_ext_authz(*ext_authz_server.address(), &[]);
+
+		let seat_provider = llm::NamedAIProvider {
+			name: "codex-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider {
+				model_override: None,
+				account_id_override: None,
+				default_account_id: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", seat_upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![
+				BackendTrafficPolicy::ExtAuthz(Arc::new(ext_authz)),
+				BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+					BackendAuthKind::SubscriptionPassthrough(Box::default()),
+				)),
+			],
+		};
+		let providers = EndpointSet::new(vec![vec![("codex-seat".into(), seat_provider)]]);
+		let seat_info = providers
+			.find_endpoint(|p, info| (p.name.as_str() == "codex-seat").then(|| info.clone()))
+			.unwrap();
+		let mut ai_backend = llm::AIBackend::new(providers);
+		ai_backend.default_health = Some(health::Policy {
+			unhealthy_expression: Some(Arc::new(
+				crate::cel::Expression::new_strict("response.code == 429").unwrap(),
+			)),
+			eviction: Some(health::Eviction {
+				consecutive_failures: Some(1),
+				..Default::default()
+			}),
+		});
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![TrafficPolicy::AI(Arc::new(
+			serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+		))];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*seat_upstream.address())
+			.with_backend(*ext_authz_server.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(Backend::AI(ResourceName::new("llm".into(), "".into()), ai_backend).into())
+			.with_route(route);
+
+		let res = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([(
+				::http::header::CONTENT_TYPE,
+				HeaderValue::from_static("application/json"),
+			)]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"hi","stream":false}"#.to_vec(),
+			))
+			.send(t.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+
+		assert_eq!(res.status(), 429);
+		assert_eq!(seat_upstream.received_requests().await.unwrap().len(), 0);
+		assert_eq!(seat_info.times_ejected(), 0);
+		assert_eq!(seat_info.consecutive_failures(), 0);
+	}
+
+	#[tokio::test]
+	async fn codex_disallowed_passthrough_path_returns_400_without_evicting() {
+		use crate::http::auth::{BackendAuth, BackendAuthKind, DEFAULT_UPSTREAM_AUTH_HEADER_STR};
+		use crate::http::health;
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let upstream = wiremock::MockServer::start().await;
+		let seat_provider = llm::NamedAIProvider {
+			name: "codex-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider {
+				model_override: None,
+				account_id_override: None,
+				default_account_id: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::SubscriptionPassthrough(Box::default()),
+			))],
+		};
+		let providers = EndpointSet::new(vec![vec![("codex-seat".into(), seat_provider)]]);
+		let seat_info = providers
+			.find_endpoint(|p, info| (p.name.as_str() == "codex-seat").then(|| info.clone()))
+			.unwrap();
+		let mut ai_backend = llm::AIBackend::new(providers);
+		ai_backend.default_health = Some(health::Policy {
+			unhealthy_expression: Some(Arc::new(
+				crate::cel::Expression::new_strict("response.code >= 400").unwrap(),
+			)),
+			eviction: Some(health::Eviction {
+				consecutive_failures: Some(1),
+				..Default::default()
+			}),
+		});
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![TrafficPolicy::AI(Arc::new(
+			serde_json::from_value(json!({ "routes": { "/v1/audio/speech": "passthrough" } })).unwrap(),
+		))];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*upstream.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(Backend::AI(ResourceName::new("llm".into(), "".into()), ai_backend).into())
+			.with_route(route);
+
+		let res = RequestBuilder::new(Method::POST, "http://lo/v1/audio/speech")
+			.headers(::http::HeaderMap::from_iter([(
+				HeaderName::from_static(DEFAULT_UPSTREAM_AUTH_HEADER_STR),
+				HeaderValue::from_static("Bearer eyJ-seat"),
+			)]))
+			.body(crate::http::Body::from(b"{}".to_vec()))
+			.send(t.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+
+		assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+		assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
+		assert_eq!(seat_info.times_ejected(), 0);
+		assert_eq!(seat_info.consecutive_failures(), 0);
+	}
+
+	#[tokio::test]
+	async fn codex_realtime_websocket_rejected_with_400_before_upstream() {
+		use crate::http::auth::{BackendAuth, BackendAuthKind, DEFAULT_UPSTREAM_AUTH_HEADER_STR};
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let upstream = wiremock::MockServer::start().await;
+		let seat_provider = llm::NamedAIProvider {
+			name: "codex-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider {
+				model_override: None,
+				account_id_override: None,
+				default_account_id: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::SubscriptionPassthrough(Box::default()),
+			))],
+		};
+		let providers = EndpointSet::new(vec![vec![("codex-seat".into(), seat_provider)]]);
+		let seat_info = providers
+			.find_endpoint(|p, info| (p.name.as_str() == "codex-seat").then(|| info.clone()))
+			.unwrap();
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![TrafficPolicy::AI(Arc::new(
+			serde_json::from_value(json!({ "routes": { "/v1/realtime": "realtime" } })).unwrap(),
+		))];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*upstream.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(
+				Backend::AI(
+					ResourceName::new("llm".into(), "".into()),
+					llm::AIBackend::new(providers),
+				)
+				.into(),
+			)
+			.with_route(route);
+
+		let mut req = ws_upgrade_request("http://lo/v1/realtime?model=gpt-realtime");
+		req.headers_mut().insert(
+			HeaderName::from_static(DEFAULT_UPSTREAM_AUTH_HEADER_STR),
+			HeaderValue::from_static("Bearer eyJ-seat"),
+		);
+		let res = t
+			.serve_http(proxymock::BIND_KEY)
+			.request(req)
+			.await
+			.unwrap();
+
+		assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+		assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
+		assert_eq!(seat_info.times_ejected(), 0);
+	}
+
+	#[tokio::test]
+	async fn backend_level_custom_subscription_headers_strip_on_spill_mark_sensitive_and_record_seat_skipped()
+	 {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::store::RequestPolicy;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let custom_source = HeaderName::from_static("x-custom-pool-token");
+		let custom_gw = HeaderName::from_static("x-custom-gw-key");
+		let custom_mode = HeaderName::from_static("x-custom-mode");
+		let custom_seat = HeaderName::from_static("x-custom-seat");
+
+		let sub_cfg = SubscriptionPassthroughAuth {
+			source_header: custom_source.clone(),
+			strip_gateway_headers: vec![custom_gw.clone()],
+			pool_mode_header: Some(custom_mode.clone()),
+			seat_id_header: Some(custom_seat.clone()),
+			..Default::default()
+		};
+
+		// Verify mark_subscription_sensitive_headers marks custom headers sensitive.
+		let mut probe_req = ::http::Request::builder()
+			.uri("http://lo/v1/responses")
+			.header(custom_source.clone(), "Bearer secret-tok")
+			.header(custom_gw.clone(), "gw-secret")
+			.header(custom_mode.clone(), "seat_pool")
+			.header(custom_seat.clone(), "seat-9")
+			.body(crate::http::Body::empty())
+			.unwrap();
+		super::mark_subscription_sensitive_headers(&mut probe_req, &[], std::slice::from_ref(&sub_cfg));
+		assert!(probe_req.headers()[&custom_source].is_sensitive());
+		assert!(probe_req.headers()[&custom_gw].is_sensitive());
+		assert!(probe_req.headers()[&custom_mode].is_sensitive());
+		assert!(probe_req.headers()[&custom_seat].is_sensitive());
+
+		// Case A: 429 from seat upstream spills to vault and strips custom headers.
+		let seat_upstream = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::method("POST"))
+			.and(wiremock::matchers::path("/backend-api/codex/responses"))
+			.respond_with(ResponseTemplate::new(429).set_body_string("busy"))
+			.mount(&seat_upstream)
+			.await;
+		let vault_upstream = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::method("POST"))
+			.and(wiremock::matchers::path("/v1/responses"))
+			.respond_with(ResponseTemplate::new(200).set_body_json(ok_responses_payload("resp_vault")))
+			.mount(&vault_upstream)
+			.await;
+
+		let build_backend = || {
+			let seat_provider = llm::NamedAIProvider {
+				name: "codex-seat".into(),
+				provider: llm::AIProvider::Codex(llm::codex::Provider {
+					model_override: None,
+					account_id_override: None,
+					default_account_id: None,
+				}),
+				provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+					strng::format!("/{}", seat_upstream.address()),
+				)),
+				host_override: None,
+				path_override: None,
+				path_prefix: None,
+				tokenize: false,
+				inline_policies: vec![],
+			};
+			let vault_provider = llm::NamedAIProvider {
+				name: "openai-vault".into(),
+				provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+					model_override: None,
+					moderation: None,
+				}),
+				provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+					strng::format!("/{}", vault_upstream.address()),
+				)),
+				host_override: None,
+				path_override: None,
+				path_prefix: None,
+				tokenize: false,
+				inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+					BackendAuthKind::Key {
+						value: SecretString::from("sk-vault-openai".to_owned()).into(),
+						location: None,
+					},
+				))],
+			};
+			let providers = EndpointSet::new(vec![
+				vec![("codex-seat".into(), seat_provider)],
+				vec![("openai-vault".into(), vault_provider)],
+			]);
+			crate::types::agent::BackendWithPolicies {
+				backend: Backend::AI(
+					ResourceName::new("llm".into(), "".into()),
+					llm::AIBackend::new(providers),
+				),
+				inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+					BackendAuthKind::SubscriptionPassthrough(Box::new(sub_cfg.clone())),
+				))],
+			}
+		};
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+		route.inline_policies = vec![
+			TrafficPolicy::Retry(crate::http::retry::Policy {
+				attempts: 1,
+				backoff: None,
+				codes: Box::new([StatusCode::TOO_MANY_REQUESTS]),
+				precondition: None,
+				condition: None,
+			}),
+			TrafficPolicy::Transformation(RequestPolicy::single(telemetry_header_transformation())),
+			TrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+			)),
+		];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*seat_upstream.address())
+			.with_backend(*vault_upstream.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(build_backend())
+			.with_route(route);
+
+		let res = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([
+				(
+					::http::header::CONTENT_TYPE,
+					HeaderValue::from_static("application/json"),
+				),
+				(
+					custom_source.clone(),
+					HeaderValue::from_static("Bearer eyJ-custom"),
+				),
+				(custom_gw.clone(), HeaderValue::from_static("gw-secret")),
+			]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"spill custom","stream":false}"#.to_vec(),
+			))
+			.send(t.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), 200);
+		assert_eq!(
+			res
+				.headers()
+				.get("x-llm-spilled-over")
+				.and_then(|v| v.to_str().ok()),
+			Some("true")
+		);
+		let vault_reqs = vault_upstream.received_requests().await.unwrap();
+		assert_eq!(vault_reqs.len(), 1);
+		assert!(vault_reqs[0].headers.get(&custom_source).is_none());
+		assert!(vault_reqs[0].headers.get(&custom_gw).is_none());
+
+		// Case B: route ext_authz injects pool_exhausted on custom_mode -> skips seat and sets seat_skipped.
+		let ext_authz_server = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::any())
+			.respond_with(ResponseTemplate::new(200).insert_header(&custom_mode, "pool_exhausted"))
+			.mount(&ext_authz_server)
+			.await;
+		let ext_authz = build_http_ext_authz(*ext_authz_server.address(), &[custom_mode.as_str()]);
+
+		let mut skip_route = proxymock::basic_named_route(strng::literal!("/llm"));
+		skip_route.inline_policies = vec![
+			TrafficPolicy::ExtAuthz(RequestPolicy::single(ext_authz)),
+			TrafficPolicy::Transformation(RequestPolicy::single(telemetry_header_transformation())),
+			TrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+			)),
+		];
+		let t_skip = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*seat_upstream.address())
+			.with_backend(*vault_upstream.address())
+			.with_backend(*ext_authz_server.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(build_backend())
+			.with_route(skip_route);
+
+		let res_skip = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([
+				(
+					::http::header::CONTENT_TYPE,
+					HeaderValue::from_static("application/json"),
+				),
+				(
+					custom_source.clone(),
+					HeaderValue::from_static("Bearer eyJ-custom"),
+				),
+				(custom_gw.clone(), HeaderValue::from_static("gw-secret")),
+			]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"skip custom","stream":false}"#.to_vec(),
+			))
+			.send(t_skip.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+		assert_eq!(res_skip.status(), 200);
+		assert_eq!(
+			res_skip
+				.headers()
+				.get("x-llm-seat-skipped")
+				.and_then(|v| v.to_str().ok()),
+			Some("true")
+		);
+		assert_eq!(
+			res_skip
+				.headers()
+				.get("x-llm-spilled-over")
+				.and_then(|v| v.to_str().ok()),
+			Some("true")
+		);
+	}
+
+	#[tokio::test]
+	async fn store_wide_custom_source_header_stripped_on_vault_backend_while_unrelated_preserves_gateway_key()
+	 {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::types::agent::{Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let custom_source = HeaderName::from_static("x-acme-pool-token");
+		let vault_upstream = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::method("POST"))
+			.and(wiremock::matchers::path("/v1/responses"))
+			.respond_with(ResponseTemplate::new(200).set_body_json(ok_responses_payload("resp_vault")))
+			.mount(&vault_upstream)
+			.await;
+
+		let make_vault_backend = |name: &str| {
+			let provider = llm::NamedAIProvider {
+				name: "openai-vault".into(),
+				provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+					model_override: None,
+					moderation: None,
+				}),
+				provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+					strng::format!("/{}", vault_upstream.address()),
+				)),
+				host_override: None,
+				path_override: None,
+				path_prefix: None,
+				tokenize: false,
+				inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+					BackendAuthKind::Key {
+						value: SecretString::from("sk-vault-openai".to_owned()).into(),
+						location: None,
+					},
+				))],
+			};
+			Backend::AI(
+				ResourceName::new(name.into(), "".into()),
+				llm::AIBackend::new(EndpointSet::new(vec![vec![(
+					"openai-vault".into(),
+					provider,
+				)]])),
+			)
+		};
+
+		// Store A: has another AIBackend with custom sourceHeader; vault backend strips it.
+		let other_seat_provider = llm::NamedAIProvider {
+			name: "other-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider::default()),
+			provider_backend: None,
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth {
+					source_header: custom_source.clone(),
+					..Default::default()
+				})),
+			))],
+		};
+		let other_seat_backend = Backend::AI(
+			ResourceName::new("other-seat".into(), "".into()),
+			llm::AIBackend::new(EndpointSet::new(vec![vec![(
+				"other-seat".into(),
+				other_seat_provider,
+			)]])),
+		);
+		let mut route_a = proxymock::basic_named_route(strng::literal!("/vault-a"));
+		route_a.inline_policies = vec![TrafficPolicy::AI(Arc::new(
+			serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+		))];
+		let t_a = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*vault_upstream.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(other_seat_backend.into())
+			.with_raw_backend(make_vault_backend("vault-a").into())
+			.with_route(route_a);
+
+		let res_a = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([
+				(
+					::http::header::CONTENT_TYPE,
+					HeaderValue::from_static("application/json"),
+				),
+				(
+					custom_source.clone(),
+					HeaderValue::from_static("Bearer leaked"),
+				),
+			]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"store strip","stream":false}"#.to_vec(),
+			))
+			.send(t_a.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+		assert_eq!(res_a.status(), 200);
+		let reqs_a = vault_upstream.received_requests().await.unwrap();
+		assert_eq!(reqs_a.len(), 1);
+		assert!(reqs_a[0].headers.get(&custom_source).is_none());
+
+		// Store B: zero subscriptionPassthrough anywhere in store; x-gateway-key is preserved.
+		let mut route_b = proxymock::basic_named_route(strng::literal!("/vault-b"));
+		route_b.inline_policies = vec![TrafficPolicy::AI(Arc::new(
+			serde_json::from_value(json!({ "routes": { "/v1/responses": "responses" } })).unwrap(),
+		))];
+		let t_b = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*vault_upstream.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(make_vault_backend("vault-b").into())
+			.with_route(route_b);
+
+		let res_b = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([
+				(
+					::http::header::CONTENT_TYPE,
+					HeaderValue::from_static("application/json"),
+				),
+				(
+					HeaderName::from_static("x-gateway-key"),
+					HeaderValue::from_static("unrelated-caller-key"),
+				),
+			]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"preserve gw key","stream":false}"#.to_vec(),
+			))
+			.send(t_b.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+		assert_eq!(res_b.status(), 200);
+		let reqs_b = vault_upstream.received_requests().await.unwrap();
+		assert_eq!(reqs_b.len(), 2);
+		assert_eq!(
+			reqs_b[1]
+				.headers
+				.get("x-gateway-key")
+				.and_then(|v| v.to_str().ok()),
+			Some("unrelated-caller-key")
+		);
+	}
+
+	#[tokio::test]
+	async fn vault_only_model_router_rejects_exhausted_paid_budget_before_route_ext_authz() {
+		use secrecy::SecretString;
+
+		use crate::http::apikey::LocalAPIKeys;
+		use crate::http::auth::{AuthorizationLocation, BackendAuth, BackendAuthKind};
+		use crate::llm::model_router::{ModelRoute, ModelRoutePolicies, ModelRouter, ModelVisibility};
+		use crate::proxy::request_builder::RequestBuilder;
+		use crate::store::RequestPolicy;
+		use crate::types::agent::{
+			Backend, BackendReference, BackendTrafficPolicy, ResourceName, RouteBackendReference,
+			TrafficPolicy,
+		};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let pool =
+			crate::database::DatabasePool::connect_with_max_connections("sqlite::memory:", Some(1))
+				.await
+				.unwrap();
+		let upstream = wiremock::MockServer::start().await;
+		let ext_authz_server = wiremock::MockServer::start().await;
+		Mock::given(wiremock::matchers::any())
+			.respond_with(ResponseTemplate::new(200))
+			.mount(&ext_authz_server)
+			.await;
+		let ext_authz = build_http_ext_authz(*ext_authz_server.address(), &[]);
+
+		let keys: LocalAPIKeys = serde_json::from_value(json!({
+			"keys": [{
+				"key": "gw-secret",
+				"metadata": {"name": "router-tenant"},
+				"budgets": [{
+					"name": "paid-tokens",
+					"billingMode": "Paid",
+					"limit": {"unit": "Tokens", "amount": 10},
+					"window": {"rolling": "1h"},
+					"onBudgetExceeded": "Block"
+				}]
+			}],
+			"mode": "strict"
+		}))
+		.unwrap();
+		let mut api_auth = keys.compile().unwrap();
+		api_auth.location = AuthorizationLocation::Header {
+			name: HeaderName::from_static("x-gateway-key"),
+			prefix: None,
+		};
+
+		let config = crate::config::parse_config("{}".to_string(), None).unwrap();
+		config.budget_policy.initialize(pool).await.unwrap();
+		config.budget_policy.register(&api_auth, false).unwrap();
+
+		// Exhaust the Paid budget upfront.
+		let matched = api_auth
+			.users
+			.values()
+			.find_map(|p| p.budgets.clone())
+			.expect("matched budgets");
+		let mut paid_exhaust = crate::cel::LLMContext::from_llm_info(
+			llm::LLMInfo::new(
+				llm::LLMRequest::default(),
+				llm::LLMResponse {
+					total_tokens: Some(10),
+					..Default::default()
+				},
+			),
+			None,
+		);
+		paid_exhaust.credential_mode = Some(llm::CredentialBillingMode::VaultedApiKey);
+		config.budget_policy.settle(&matched, &paid_exhaust);
+
+		let vault_provider = llm::NamedAIProvider {
+			name: "openai-vault".into(),
+			provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+				model_override: Some("gpt-5".into()),
+				moderation: None,
+			}),
+			provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+				strng::format!("/{}", upstream.address()),
+			)),
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::Key {
+					value: SecretString::from("sk-vault-openai".to_owned()).into(),
+					location: None,
+				},
+			))],
+		};
+		let vault_backend = Backend::AI(
+			ResourceName::new("vault-be".into(), "".into()),
+			llm::AIBackend::new(EndpointSet::new(vec![vec![(
+				"openai-vault".into(),
+				vault_provider,
+			)]])),
+		);
+		let router = ModelRouter::new(
+			vec![ModelRoute {
+				discovery: None,
+				id: None,
+				route_key: None,
+				name: "gpt-5".to_string(),
+				created: 0,
+				visibility: ModelVisibility::Public,
+				header_matches: vec![],
+				backend: RouteBackendReference {
+					weight: 1,
+					target: BackendReference::Backend(strng::literal!("/vault-be")).into(),
+					inline_policies: vec![],
+				},
+				policies: ModelRoutePolicies {
+					passthrough: None,
+					llm: Arc::default(),
+					authorization: None,
+				},
+				backend_policies: vec![],
+			}],
+			vec![],
+		);
+		let router_backend = Backend::LLMRouter(
+			ResourceName::new("llm-router".into(), "".into()),
+			Arc::new(router),
+		);
+
+		let mut route = proxymock::basic_named_route(strng::literal!("/llm-router"));
+		route.inline_policies = vec![
+			TrafficPolicy::APIKey(RequestPolicy::single(api_auth)),
+			TrafficPolicy::Budget(RequestPolicy::single(config.budget_policy.as_ref().clone())),
+			TrafficPolicy::ExtAuthz(RequestPolicy::single(ext_authz)),
+		];
+
+		let t = proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.with_backend(*upstream.address())
+			.with_backend(*ext_authz_server.address())
+			.with_bind(proxymock::simple_bind())
+			.with_raw_backend(vault_backend.into())
+			.with_raw_backend(router_backend.into())
+			.with_route(route);
+
+		let res = RequestBuilder::new(Method::POST, "http://lo/v1/responses")
+			.headers(::http::HeaderMap::from_iter([
+				(
+					::http::header::CONTENT_TYPE,
+					HeaderValue::from_static("application/json"),
+				),
+				(
+					HeaderName::from_static("x-gateway-key"),
+					HeaderValue::from_static("gw-secret"),
+				),
+			]))
+			.body(crate::http::Body::from(
+				br#"{"model":"gpt-5","input":"blocked","stream":false}"#.to_vec(),
+			))
+			.send(t.serve_http(proxymock::BIND_KEY))
+			.await
+			.unwrap();
+
+		assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+		assert_eq!(ext_authz_server.received_requests().await.unwrap().len(), 0);
+		assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
+	}
+
+	#[tokio::test]
+	async fn responses_websocket_gate_respects_route_override_model_pin_ext_proc_and_llm_authz() {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{BackendAuth, BackendAuthKind};
+		use crate::http::authorization::RuleSet;
+		use crate::store::RequestPolicy;
+		use crate::types::agent::{
+			Authorization, Backend, BackendTrafficPolicy, ResourceName, TrafficPolicy,
+		};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let upstream = wiremock::MockServer::start().await;
+		let build_test = |model_override: Option<&str>,
+		                  backend_authz: Option<Authorization>,
+		                  extra_route_policies: Vec<TrafficPolicy>| {
+			let mut inline_policies = vec![
+				BackendTrafficPolicy::BackendAuth(BackendAuth::new(BackendAuthKind::Key {
+					value: SecretString::from("sk-vault".to_owned()).into(),
+					location: None,
+				})),
+				BackendTrafficPolicy::AI(Arc::new(
+					serde_json::from_value(json!({
+						"routes": { "/v1/responses": "responses" },
+						"allowResponsesWebsocket": true
+					}))
+					.unwrap(),
+				)),
+			];
+			if let Some(authz) = backend_authz {
+				inline_policies.push(BackendTrafficPolicy::Authorization(authz));
+			}
+			let provider = llm::NamedAIProvider {
+				name: "openai-ws".into(),
+				provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+					model_override: model_override.map(strng::new),
+					moderation: None,
+				}),
+				provider_backend: Some(crate::types::agent::SimpleBackendReference::Backend(
+					strng::format!("/{}", upstream.address()),
+				)),
+				host_override: None,
+				path_override: None,
+				path_prefix: None,
+				tokenize: false,
+				inline_policies,
+			};
+			let providers = EndpointSet::new(vec![vec![("openai-ws".into(), provider)]]);
+			let mut route = proxymock::basic_named_route(strng::literal!("/llm"));
+			route.inline_policies = extra_route_policies;
+			proxymock::setup_proxy_test("{}")
+				.unwrap()
+				.with_backend(*upstream.address())
+				.with_bind(proxymock::simple_bind())
+				.with_raw_backend(
+					Backend::AI(
+						ResourceName::new("llm".into(), "".into()),
+						llm::AIBackend::new(providers),
+					)
+					.into(),
+				)
+				.with_route(route)
+		};
+
+		// 1. Route allowResponsesWebsocket: false overrides backend allowResponsesWebsocket: true.
+		let t_route_false = build_test(
+			None,
+			None,
+			vec![TrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({ "allowResponsesWebsocket": false })).unwrap(),
+			))],
+		);
+		let res = t_route_false
+			.serve_http(proxymock::BIND_KEY)
+			.request(ws_upgrade_request("http://lo/v1/responses?model=gpt-5"))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+		// 2. Provider pins a model -> refused with 405.
+		let t_model_pin = build_test(Some("gpt-5"), None, vec![]);
+		let res = t_model_pin
+			.serve_http(proxymock::BIND_KEY)
+			.request(ws_upgrade_request("http://lo/v1/responses?model=gpt-5"))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+		// 3. Active ext_proc on route -> refused with 405.
+		let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let unused_addr = closed_listener.local_addr().unwrap();
+		drop(closed_listener);
+		let ext_proc: crate::http::ext_proc::ExtProc = serde_json::from_value(json!({
+			"host": format!("127.0.0.1:{}", unused_addr.port()),
+			"failureMode": "failOpen"
+		}))
+		.unwrap();
+		let t_ext_proc = build_test(
+			None,
+			None,
+			vec![TrafficPolicy::ExtProc(RequestPolicy::single(ext_proc))],
+		);
+		let res = t_ext_proc
+			.serve_http(proxymock::BIND_KEY)
+			.request(ws_upgrade_request("http://lo/v1/responses?model=gpt-5"))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+		// 4. Route CEL authorization referencing llm.* -> refused with 405.
+		let route_llm_authz: Authorization = {
+			let rs: RuleSet = serde_json::from_value(json!({
+				"rules": [{"allow": "true || llm.requestModel == 'gpt-5'"}]
+			}))
+			.unwrap();
+			Authorization(Arc::new(rs))
+		};
+		let t_route_authz = build_test(
+			None,
+			None,
+			vec![TrafficPolicy::Authorization(route_llm_authz)],
+		);
+		let res = t_route_authz
+			.serve_http(proxymock::BIND_KEY)
+			.request(ws_upgrade_request("http://lo/v1/responses?model=gpt-5"))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+		// 5. Backend CEL authorization referencing llm.* -> refused with 405.
+		let backend_llm_authz: Authorization = {
+			let rs: RuleSet = serde_json::from_value(json!({
+				"rules": [{"allow": "true || llm.provider == 'openai'"}]
+			}))
+			.unwrap();
+			Authorization(Arc::new(rs))
+		};
+		let t_backend_authz = build_test(None, Some(backend_llm_authz), vec![]);
+		let res = t_backend_authz
+			.serve_http(proxymock::BIND_KEY)
+			.request(ws_upgrade_request("http://lo/v1/responses?model=gpt-5"))
+			.await
+			.unwrap();
+		assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+		assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
 	}
 }
 

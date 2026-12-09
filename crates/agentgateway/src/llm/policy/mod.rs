@@ -216,8 +216,15 @@ pub struct Policy {
 	)]
 	pub routes: SortedRoutes,
 	/// Allow Responses API WebSocket upgrades on routes governed by this policy.
-	#[serde(default, skip_serializing_if = "crate::serdes::is_default")]
-	pub allow_responses_websocket: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub allow_responses_websocket: Option<bool>,
+}
+
+impl Policy {
+	/// Returns whether Responses API WebSocket upgrades are explicitly allowed by this policy.
+	pub fn allows_responses_websocket(&self) -> bool {
+		self.allow_responses_websocket.unwrap_or(false)
+	}
 }
 
 fn webhook_header_expressions(g: &PromptGuard) -> impl Iterator<Item = &cel::Expression> {
@@ -3044,16 +3051,25 @@ mod responses_websocket_policy_tests {
 	#[test]
 	fn allow_responses_websocket_defaults_false_and_roundtrips() {
 		let default_policy: Policy = serde_json::from_value(serde_json::json!({})).unwrap();
-		assert!(!default_policy.allow_responses_websocket);
+		assert_eq!(default_policy.allow_responses_websocket, None);
+		assert!(!default_policy.allows_responses_websocket());
 		assert!(!default_policy.requires_request_inspection());
 		let serialized = serde_json::to_value(&default_policy).unwrap();
 		assert!(serialized.get("allowResponsesWebsocket").is_none());
 
 		let opted_in: Policy =
 			serde_json::from_value(serde_json::json!({ "allowResponsesWebsocket": true })).unwrap();
-		assert!(opted_in.allow_responses_websocket);
+		assert_eq!(opted_in.allow_responses_websocket, Some(true));
+		assert!(opted_in.allows_responses_websocket());
 		let serialized_in = serde_json::to_value(&opted_in).unwrap();
 		assert_eq!(serialized_in["allowResponsesWebsocket"], true);
+
+		let opted_out: Policy =
+			serde_json::from_value(serde_json::json!({ "allowResponsesWebsocket": false })).unwrap();
+		assert_eq!(opted_out.allow_responses_websocket, Some(false));
+		assert!(!opted_out.allows_responses_websocket());
+		let serialized_out = serde_json::to_value(&opted_out).unwrap();
+		assert_eq!(serialized_out["allowResponsesWebsocket"], false);
 	}
 
 	#[test]

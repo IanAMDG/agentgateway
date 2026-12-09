@@ -1728,6 +1728,14 @@ impl LocalAIBackend {
 		self,
 		resources: &crate::resource_manager::ResourceFetcher,
 	) -> anyhow::Result<AIBackend> {
+		self.translate_with_parent_auth(resources, None).await
+	}
+
+	pub async fn translate_with_parent_auth(
+		self,
+		resources: &crate::resource_manager::ResourceFetcher,
+		parent_backend_auth: Option<&crate::http::auth::BackendAuth>,
+	) -> anyhow::Result<AIBackend> {
 		let providers = match self {
 			LocalAIBackend::Provider(p) => {
 				vec![vec![p]]
@@ -1757,16 +1765,18 @@ impl LocalAIBackend {
 					Some(p) => p.translate(resources).await?,
 					None => Vec::new(),
 				};
-				let is_subscription = policies.iter().any(|pol| {
-					matches!(
-						pol,
-						crate::types::agent::BackendTrafficPolicy::BackendAuth(auth)
-							if matches!(
-								auth.kind,
-								Some(crate::http::auth::BackendAuthKind::SubscriptionPassthrough(_))
-							)
-					)
+				let provider_auth = policies.iter().find_map(|pol| match pol {
+					crate::types::agent::BackendTrafficPolicy::BackendAuth(auth) => Some(auth),
+					_ => None,
 				});
+				let is_subscription = matches!(
+					provider_auth
+						.or(parent_backend_auth)
+						.and_then(|auth| auth.kind.as_ref()),
+					Some(crate::http::auth::BackendAuthKind::SubscriptionPassthrough(
+						_
+					))
+				);
 				if is_subscription {
 					has_subscription = true;
 				} else {
@@ -1868,6 +1878,18 @@ impl LocalBackend {
 		name: ResourceName,
 		resources: &crate::resource_manager::ResourceFetcher,
 		mcp_session_ttl: Duration,
+	) -> anyhow::Result<Vec<BackendWithPolicies>> {
+		self
+			.as_backends_with_parent_auth(name, resources, mcp_session_ttl, None)
+			.await
+	}
+
+	pub async fn as_backends_with_parent_auth(
+		&self,
+		name: ResourceName,
+		resources: &crate::resource_manager::ResourceFetcher,
+		mcp_session_ttl: Duration,
+		parent_backend_auth: Option<&crate::http::auth::BackendAuth>,
 	) -> anyhow::Result<Vec<BackendWithPolicies>> {
 		Ok(match self {
 			LocalBackend::Service { .. } => vec![], // These stay as references
@@ -2007,7 +2029,10 @@ impl LocalBackend {
 				backends
 			},
 			LocalBackend::AI(tgt) => {
-				let be = tgt.clone().translate(resources).await?;
+				let be = tgt
+					.clone()
+					.translate_with_parent_auth(resources, parent_backend_auth)
+					.await?;
 				vec![Backend::AI(name, be).into()]
 			},
 			LocalBackend::Aws(aws_backend) => {
@@ -3494,8 +3519,17 @@ async fn convert(
 		};
 		let name = local_name(b.name);
 		let lb: LocalBackend = b.spec.into();
+		let parent_backend_auth = policies.iter().find_map(|pol| match pol {
+			BackendTrafficPolicy::BackendAuth(auth) => Some(auth),
+			_ => None,
+		});
 		let mut bws = lb
-			.as_backends(name.clone(), resources, config.mcp.session_ttl)
+			.as_backends_with_parent_auth(
+				name.clone(),
+				resources,
+				config.mcp.session_ttl,
+				parent_backend_auth,
+			)
 			.await?;
 
 		// as_backends may expand a single LocalBackend into multiple Backends (e.g. MCP)
@@ -3709,7 +3743,208 @@ async fn convert(
 		workloads,
 		services,
 	};
+	validate_normalized_ai_priority_groups(&normalized)?;
 	Ok(normalized)
+}
+
+fn ai_priority_groups(ai: &AIBackend) -> anyhow::Result<Vec<Vec<Strng>>> {
+	let serialized = serde_json::to_value(&ai.providers)?;
+	let groups = serialized
+		.as_array()
+		.ok_or_else(|| anyhow::anyhow!("expected AI provider priority groups array"))?;
+	let mut result = Vec::with_capacity(groups.len());
+	for group in groups {
+		let mut names = Vec::new();
+		for pool in ["active", "rejected"] {
+			if let Some(entries) = group.get(pool).and_then(|v| v.as_object()) {
+				names.extend(entries.keys().map(strng::new));
+			}
+		}
+		result.push(names);
+	}
+	Ok(result)
+}
+
+fn validate_ai_priority_groups_with_parent(
+	ai: &AIBackend,
+	backend_name: &ResourceName,
+	binds: &crate::store::BindStore,
+	parent_backend_auth: Option<&crate::http::auth::BackendAuth>,
+) -> anyhow::Result<()> {
+	for group in ai_priority_groups(ai)? {
+		let mut has_subscription = false;
+		let mut has_non_subscription = false;
+		for provider_name in group {
+			let Some(is_subscription) = ai.providers.find_endpoint(|provider, _| {
+				if provider.name != provider_name {
+					return None;
+				}
+				Some(
+					AIBackend::effective_provider_subscription_passthrough(
+						provider,
+						binds,
+						backend_name,
+						parent_backend_auth,
+					)
+					.is_some(),
+				)
+			}) else {
+				continue;
+			};
+			if is_subscription {
+				has_subscription = true;
+			} else {
+				has_non_subscription = true;
+			}
+		}
+		if has_subscription && has_non_subscription {
+			bail!(
+				"AI backend priority group cannot mix subscriptionPassthrough providers with non-subscriptionPassthrough providers"
+			);
+		}
+	}
+	Ok(())
+}
+
+fn validate_normalized_ai_priority_groups(
+	normalized: &NormalizedLocalConfig,
+) -> anyhow::Result<()> {
+	let mut binds = crate::store::BindStore::default();
+	for pol in &normalized.policies {
+		binds.insert_policy(pol.clone());
+	}
+	let mut listener_names = HashMap::new();
+	for bind in &normalized.binds {
+		for listener in bind.listeners.iter() {
+			listener_names.insert(listener.key.clone(), listener.name.clone());
+		}
+	}
+	let ai_backends: HashMap<Strng, (&ResourceName, &AIBackend, &[BackendTrafficPolicy])> =
+		normalized
+			.backends
+			.iter()
+			.filter_map(|bw| match &bw.backend {
+				Backend::AI(name, ai) => {
+					Some((bw.backend.name(), (name, ai, bw.inline_policies.as_slice())))
+				},
+				_ => None,
+			})
+			.collect();
+	if ai_backends.is_empty() {
+		return Ok(());
+	}
+
+	for (backend_name, ai, inline_policies) in ai_backends.values() {
+		let backend_target = crate::types::agent::BackendTargetRef::Backend {
+			name: backend_name.name.as_ref(),
+			namespace: backend_name.namespace.as_ref(),
+			section: None,
+			kind: backend_name.kind.as_deref(),
+		};
+		let parent_policies = binds.backend_policies(backend_target, &[inline_policies], None);
+		validate_ai_priority_groups_with_parent(
+			ai,
+			backend_name,
+			&binds,
+			parent_policies.backend_auth.as_ref(),
+		)?;
+	}
+
+	let mut route_group_parents: HashMap<&Strng, Vec<(&ListenerName, &RouteName)>> = HashMap::new();
+	for (listener_key, routes) in &normalized.listener_routes {
+		let Some(listener_name) = listener_names.get(listener_key) else {
+			continue;
+		};
+		for route in routes {
+			for br in &route.backends {
+				if let RouteBackendTarget::RouteGroup(rg_key) = &br.target {
+					route_group_parents
+						.entry(rg_key)
+						.or_default()
+						.push((listener_name, &route.name));
+					continue;
+				}
+				if let Some(BackendReference::Backend(ref_name)) = br.target.as_backend_reference()
+					&& let Some((backend_name, ai, backend_inline)) = ai_backends.get(&ref_name)
+				{
+					let route_path = crate::store::RoutePath {
+						listener: listener_name,
+						service: route.service_key.as_ref(),
+						routes: vec![&route.name],
+						route_inlines: vec![],
+					};
+					let backend_target = crate::types::agent::BackendTargetRef::Backend {
+						name: backend_name.name.as_ref(),
+						namespace: backend_name.namespace.as_ref(),
+						section: None,
+						kind: backend_name.kind.as_deref(),
+					};
+					let parent_policies = binds.backend_policies(
+						backend_target,
+						&[backend_inline, br.inline_policies.as_slice()],
+						Some(route_path),
+					);
+					validate_ai_priority_groups_with_parent(
+						ai,
+						backend_name,
+						&binds,
+						parent_policies.backend_auth.as_ref(),
+					)?;
+				}
+			}
+		}
+	}
+
+	for (rg_key, routes) in &normalized.route_groups {
+		for route in routes {
+			for br in &route.backends {
+				if let Some(BackendReference::Backend(ref_name)) = br.target.as_backend_reference()
+					&& let Some((backend_name, ai, backend_inline)) = ai_backends.get(&ref_name)
+				{
+					let backend_target = crate::types::agent::BackendTargetRef::Backend {
+						name: backend_name.name.as_ref(),
+						namespace: backend_name.namespace.as_ref(),
+						section: None,
+						kind: backend_name.kind.as_deref(),
+					};
+					if let Some(parents) = route_group_parents.get(rg_key) {
+						for (listener_name, parent_route_name) in parents {
+							let route_path = crate::store::RoutePath {
+								listener: listener_name,
+								service: route.service_key.as_ref(),
+								routes: vec![parent_route_name, &route.name],
+								route_inlines: vec![],
+							};
+							let parent_policies = binds.backend_policies(
+								backend_target.clone(),
+								&[backend_inline, br.inline_policies.as_slice()],
+								Some(route_path),
+							);
+							validate_ai_priority_groups_with_parent(
+								ai,
+								backend_name,
+								&binds,
+								parent_policies.backend_auth.as_ref(),
+							)?;
+						}
+					} else {
+						let parent_policies = binds.backend_policies(
+							backend_target,
+							&[backend_inline, br.inline_policies.as_slice()],
+							None,
+						);
+						validate_ai_priority_groups_with_parent(
+							ai,
+							backend_name,
+							&binds,
+							parent_policies.backend_auth.as_ref(),
+						)?;
+					}
+				}
+			}
+		}
+	}
+	Ok(())
 }
 
 fn apply_implicit_default_gateway(config: &mut LocalConfig) {
@@ -5221,7 +5456,7 @@ async fn convert_llm_config(
 			wildcard_patterns: Arc::new(vec![]),
 			prompt_caching: model_config.prompt_caching.clone(),
 			routes: Default::default(),
-			allow_responses_websocket: false,
+			allow_responses_websocket: None,
 		})));
 		let resolved_inline_policies = pols.clone();
 		let backend_with_policies = BackendWithPolicies {
@@ -5797,9 +6032,18 @@ pub async fn convert_route(
 				bref.into()
 			},
 		};
+		let parent_backend_auth = policies.iter().find_map(|pol| match pol {
+			BackendTrafficPolicy::BackendAuth(auth) => Some(auth),
+			_ => None,
+		});
 		let backends = b
 			.backend
-			.as_backends(be_name.clone(), resources, config.mcp.session_ttl)
+			.as_backends_with_parent_auth(
+				be_name.clone(),
+				resources,
+				config.mcp.session_ttl,
+				parent_backend_auth,
+			)
 			.await?;
 		let bref = RouteBackendReference {
 			weight: b.weight,

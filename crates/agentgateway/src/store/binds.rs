@@ -514,6 +514,7 @@ pub struct LLMRequestPolicies {
 	pub local_rate_limit: Option<Arc<http::localratelimit::RateLimits>>,
 	pub remote_rate_limit: Option<Arc<http::remoteratelimit::RemoteRateLimit>>,
 	pub llm: Option<Arc<llm::Policy>>,
+	pub has_llm_authorization: bool,
 }
 
 impl LLMRequestPolicies {
@@ -528,7 +529,14 @@ impl LLMRequestPolicies {
 			return Arc::new(route_policies);
 		};
 
-		route_policies.llm = Some(Self::merge_llm_policies(&be, &re));
+		let mut merged = Self::merge_llm_policies(&be, &re);
+		let route_override = re
+			.allow_responses_websocket
+			.or(be.allow_responses_websocket);
+		if merged.allow_responses_websocket != route_override {
+			Arc::make_mut(&mut merged).allow_responses_websocket = route_override;
+		}
+		route_policies.llm = Some(merged);
 		Arc::new(route_policies)
 	}
 
@@ -585,8 +593,9 @@ impl LLMRequestPolicies {
 			} else {
 				preferred.routes.clone()
 			},
-			allow_responses_websocket: preferred.allow_responses_websocket
-				|| fallback.allow_responses_websocket,
+			allow_responses_websocket: preferred
+				.allow_responses_websocket
+				.or(fallback.allow_responses_websocket),
 		})
 	}
 }
@@ -1658,6 +1667,87 @@ impl Store {
 
 	pub fn backend(&self, r: &BackendKey) -> Option<Arc<BackendWithPolicies>> {
 		self.backends.get(r).cloned()
+	}
+
+	/// Collects every `SubscriptionPassthroughAuth` configured across all backends (backend inline
+	/// policies and `Backend::AI` provider inline policies) and all targeted policies in the store.
+	pub fn all_subscription_passthrough_configs(
+		&self,
+	) -> Vec<crate::http::auth::SubscriptionPassthroughAuth> {
+		let mut configs = Vec::new();
+		let mut push_policy = |pol: &BackendTrafficPolicy| {
+			if let BackendTrafficPolicy::BackendAuth(auth) = pol
+				&& let Some(crate::http::auth::BackendAuthKind::SubscriptionPassthrough(cfg)) =
+					auth.kind.as_ref()
+			{
+				configs.push((**cfg).clone());
+			}
+		};
+		for bwp in self.backends.values() {
+			for pol in &bwp.inline_policies {
+				push_policy(pol);
+			}
+			if let Backend::AI(_, ai) = &bwp.backend {
+				ai.providers.any(|provider| {
+					for pol in &provider.inline_policies {
+						push_policy(pol);
+					}
+					false
+				});
+			}
+		}
+		for tp in self.policies_by_key.values() {
+			if let Some(pol) = tp.policy.as_backend() {
+				push_policy(pol);
+			}
+		}
+		configs
+	}
+
+	/// Computes the deduplicated set of subscription passthrough headers to strip from a
+	/// non-subscription request, returning empty when no `subscriptionPassthrough` policy exists
+	/// anywhere in the store and `prev_attempt_was_seat` is false.
+	pub fn subscription_strip_headers_for_request(
+		&self,
+		extra_configs: &[crate::http::auth::SubscriptionPassthroughAuth],
+		prev_attempt_was_seat: bool,
+	) -> Vec<::http::HeaderName> {
+		let mut configs = self.all_subscription_passthrough_configs();
+		configs.extend(extra_configs.iter().cloned());
+		if configs.is_empty() && !prev_attempt_was_seat {
+			return Vec::new();
+		}
+		let mut headers = Vec::new();
+		let mut push_unique = |name: ::http::HeaderName| {
+			if !headers.contains(&name) {
+				headers.push(name);
+			}
+		};
+		for default in [
+			crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+			crate::http::auth::DEFAULT_GATEWAY_KEY_HEADER_STR,
+			crate::llm::codex::ACCOUNT_ID_HEADER_STR,
+			crate::http::auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			crate::http::auth::DEFAULT_SEAT_ID_HEADER_STR,
+		] {
+			push_unique(::http::HeaderName::from_static(default));
+		}
+		for cfg in configs {
+			push_unique(cfg.source_header);
+			for h in cfg.strip_gateway_headers {
+				push_unique(h);
+			}
+			for h in cfg.passthrough_headers {
+				push_unique(h);
+			}
+			if let Some(h) = cfg.pool_mode_header {
+				push_unique(h);
+			}
+			if let Some(h) = cfg.seat_id_header {
+				push_unique(h);
+			}
+		}
+		headers
 	}
 
 	#[instrument(

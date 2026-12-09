@@ -71,7 +71,8 @@ impl ProxyError {
 			ProxyError::APIKeyAuthenticationFailure(_) => ProxyResponseReason::APIKeyAuth,
 			ProxyError::BackendAuthenticationFailed(
 				http::auth::BackendAuthError::SubscriptionCredential(_),
-			) => ProxyResponseReason::SubscriptionAuth,
+			)
+			| ProxyError::SeatPoolExhausted => ProxyResponseReason::SubscriptionAuth,
 			ProxyError::ExternalAuthorizationFailed(_) => ProxyResponseReason::ExtAuth,
 			ProxyError::MCP(mcp::Error::RateLimited { .. }) => ProxyResponseReason::RateLimit,
 			ProxyError::MCP(mcp::Error::Authorization(..)) => ProxyResponseReason::Authorization,
@@ -242,6 +243,8 @@ pub enum ProxyError {
 	AuthorizationFailed,
 	#[error("backend authentication failed: {0}")]
 	BackendAuthenticationFailed(#[from] http::auth::BackendAuthError),
+	#[error("seat pool exhausted")]
+	SeatPoolExhausted,
 	#[error("parsing body: {0}")]
 	Body(http::Error),
 	#[error("upstream call failed: {0:?}")]
@@ -433,6 +436,7 @@ impl ProxyError {
 			ProxyError::UpstreamCallFailed(_) => true,
 			ProxyError::UpstreamCallTimeout => true,
 			ProxyError::DnsResolution { .. } => true,
+			ProxyError::SeatPoolExhausted => true,
 			ProxyError::MCP(mcp::Error::SendError(_, _, retryable)) => *retryable,
 			_ => false,
 		}
@@ -502,6 +506,7 @@ impl ProxyError {
 				http::auth::BackendAuthError::SubscriptionCredential(_),
 			) => "upstream subscription credential authentication failed",
 			ProxyError::BackendAuthenticationFailed(_) => "backend authentication failed",
+			ProxyError::SeatPoolExhausted => "seat pool exhausted",
 			ProxyError::Body(_) => "request body error",
 			ProxyError::UpstreamCallFailed(e) => external_upstream_message(e),
 			ProxyError::UpstreamCallTimeout | ProxyError::RequestTimeout => "request timeout",
@@ -539,6 +544,7 @@ impl ProxyError {
 				http::auth::BackendAuthError::CredentialProvider(_) => StatusCode::BAD_GATEWAY,
 				http::auth::BackendAuthError::SubscriptionCredential(_) => StatusCode::UNAUTHORIZED,
 			},
+			ProxyError::SeatPoolExhausted => StatusCode::SERVICE_UNAVAILABLE,
 			ProxyError::InvalidBackendType => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::ExtProc(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::CsrfValidationFailed => StatusCode::FORBIDDEN,

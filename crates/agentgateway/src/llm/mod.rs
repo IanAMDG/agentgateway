@@ -147,16 +147,6 @@ impl AIBackend {
 		})
 	}
 
-	/// Returns true if any provider in this backend uses `SubscriptionPassthrough` auth,
-	/// checking both inline provider policies and sub-backend policies in `binds`.
-	pub fn has_subscription_passthrough(
-		&self,
-		binds: &crate::store::BindStore,
-		backend_name: &crate::types::agent::ResourceName,
-	) -> bool {
-		self.has_subscription_passthrough_with_parent(binds, backend_name, None)
-	}
-
 	/// Collects the effective `SubscriptionPassthroughAuth` configuration for every provider in
 	/// this backend, resolving sub-backend / inline provider auth over `parent_backend_auth`.
 	pub fn subscription_auth_configs_with_parent(
@@ -184,6 +174,7 @@ impl AIBackend {
 	/// provider in this backend (including configured `source_header`, `strip_gateway_headers`,
 	/// `passthrough_headers`, `pool_mode_header`, and `seat_id_header`, plus defaults),
 	/// resolving provider auth over `parent_backend_auth`.
+	#[cfg(test)]
 	pub fn subscription_strip_headers_with_parent(
 		&self,
 		binds: &crate::store::BindStore,
@@ -222,17 +213,6 @@ impl AIBackend {
 			}
 		}
 		headers
-	}
-
-	/// Collects all header names associated with `SubscriptionPassthrough` across every
-	/// provider in this backend (including configured `source_header`, `strip_gateway_headers`,
-	/// `passthrough_headers`, `pool_mode_header`, and `seat_id_header`, plus defaults).
-	pub fn subscription_strip_headers(
-		&self,
-		binds: &crate::store::BindStore,
-		backend_name: &crate::types::agent::ResourceName,
-	) -> Vec<HeaderName> {
-		self.subscription_strip_headers_with_parent(binds, backend_name, None)
 	}
 
 	/// Resolves the effective `SubscriptionPassthroughAuth` for a single provider, preferring
@@ -4381,8 +4361,8 @@ mod codex_and_backend_tests {
 			.into(),
 		});
 
-		assert!(backend.has_subscription_passthrough(&binds, &backend_name));
-		let stripped = backend.subscription_strip_headers(&binds, &backend_name);
+		assert!(backend.has_subscription_passthrough_with_parent(&binds, &backend_name, None));
+		let stripped = backend.subscription_strip_headers_with_parent(&binds, &backend_name, None);
 		for expected in [
 			"x-upstream-authorization",
 			"x-gateway-key",
@@ -4410,7 +4390,7 @@ mod codex_and_backend_tests {
 			"plain".into(),
 			named_openai("plain", Vec::new()),
 		)]]));
-		assert!(!non_seat.has_subscription_passthrough(&binds, &backend_name));
+		assert!(!non_seat.has_subscription_passthrough_with_parent(&binds, &backend_name, None));
 	}
 
 	#[test]
