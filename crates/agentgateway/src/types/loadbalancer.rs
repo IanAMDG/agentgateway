@@ -812,6 +812,21 @@ impl<T: Clone + Sync + Send + 'static> EndpointSet<T> {
 		self.buckets.len()
 	}
 
+	/// Returns each priority bucket's endpoint keys (both active and rejected).
+	pub fn priority_group_names(&self) -> Vec<Vec<Strng>> {
+		self
+			.buckets
+			.iter()
+			.map(|bucket| {
+				let group = bucket.load_full();
+				let mut names = Vec::with_capacity(group.active.len() + group.rejected.len());
+				names.extend(group.active.keys().cloned());
+				names.extend(group.rejected.keys().cloned());
+				names
+			})
+			.collect()
+	}
+
 	/// Re-distribute every endpoint across buckets using `f`. Endpoints where `f` returns
 	/// `None` are dropped (e.g. Strict mode mismatch). EndpointInfo (health, latency, ejection
 	/// state) is preserved — same Arcs, just moved between buckets.
@@ -2091,5 +2106,43 @@ mod tests {
 		assert_eq!(r.rank(&wl("_", "_", "_", "nodeA", "clusterA")), Some(2));
 		assert_eq!(r.rank(&wl("_", "_", "_", "nodeB", "clusterA")), Some(1));
 		assert_eq!(r.rank(&wl("_", "_", "_", "nodeA", "clusterB")), Some(0));
+	}
+
+	#[test]
+	fn endpoint_set_priority_group_names_includes_active_and_rejected() {
+		let mut group0_active = IndexMap::new();
+		group0_active.insert(
+			Strng::from("primary-a"),
+			EndpointWithInfo::new(&Strng::from("primary-a"), ()),
+		);
+		let mut group0_rejected = IndexMap::new();
+		group0_rejected.insert(
+			Strng::from("primary-b"),
+			EndpointWithInfo::new(&Strng::from("primary-b"), ()),
+		);
+		let mut group1_active = IndexMap::new();
+		group1_active.insert(
+			Strng::from("fallback-a"),
+			EndpointWithInfo::new(&Strng::from("fallback-a"), ()),
+		);
+
+		let set = EndpointSet::new_with_buckets(vec![
+			Arc::new(ArcSwap::new(Arc::new(EndpointGroup::from_pools(
+				group0_active,
+				group0_rejected,
+			)))),
+			Arc::new(ArcSwap::new(Arc::new(EndpointGroup::from_pools(
+				group1_active,
+				IndexMap::new(),
+			)))),
+		]);
+
+		assert_eq!(
+			set.priority_group_names(),
+			vec![
+				vec![Strng::from("primary-a"), Strng::from("primary-b")],
+				vec![Strng::from("fallback-a")],
+			]
+		);
 	}
 }

@@ -3747,31 +3747,13 @@ async fn convert(
 	Ok(normalized)
 }
 
-fn ai_priority_groups(ai: &AIBackend) -> anyhow::Result<Vec<Vec<Strng>>> {
-	let serialized = serde_json::to_value(&ai.providers)?;
-	let groups = serialized
-		.as_array()
-		.ok_or_else(|| anyhow::anyhow!("expected AI provider priority groups array"))?;
-	let mut result = Vec::with_capacity(groups.len());
-	for group in groups {
-		let mut names = Vec::new();
-		for pool in ["active", "rejected"] {
-			if let Some(entries) = group.get(pool).and_then(|v| v.as_object()) {
-				names.extend(entries.keys().map(strng::new));
-			}
-		}
-		result.push(names);
-	}
-	Ok(result)
-}
-
 fn validate_ai_priority_groups_with_parent(
 	ai: &AIBackend,
 	backend_name: &ResourceName,
 	binds: &crate::store::BindStore,
 	parent_backend_auth: Option<&crate::http::auth::BackendAuth>,
 ) -> anyhow::Result<()> {
-	for group in ai_priority_groups(ai)? {
+	for group in ai.providers.priority_group_names() {
 		let mut has_subscription = false;
 		let mut has_non_subscription = false;
 		for provider_name in group {
