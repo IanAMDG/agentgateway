@@ -82,12 +82,98 @@ pub struct WebSocketBudgetSession {
 }
 
 impl WebSocketBudgetSession {
-	fn has_blocking_budget(&self) -> bool {
+	pub(crate) fn has_blocking_budget(&self) -> bool {
 		self
 			.budgets
 			.iter()
 			.any(|budget| budget.has_blocking_for_mode(self.credential_mode))
 	}
+
+	pub(crate) fn settle_and_check_turn(&self, turn_info: &LLMInfo) -> Result<(), Error> {
+		let mut turn_ctx =
+			crate::cel::LLMContext::from_llm_info(turn_info.clone(), Some(self.catalog.as_ref()));
+		turn_ctx.credential_mode = Some(self.credential_mode);
+		turn_ctx.seat_id = self.seat_id.as_deref().map(crate::strng::new);
+		turn_ctx.spilled_over = self.spilled_over;
+		for budget in &self.budgets {
+			budget.settle_turn(&turn_ctx);
+		}
+		for budget in &self.budgets {
+			match budget.check_for_mode(self.credential_mode) {
+				Ok(Some(_exceeded)) => {
+					return Err(Error::other("budget exceeded"));
+				},
+				Ok(None) => {},
+				Err(err) => {
+					if self.has_blocking_budget() {
+						return Err(Error::other(err));
+					}
+				},
+			}
+		}
+		Ok(())
+	}
+}
+
+fn realtime_llm_response(usage: &RealtimeResponseUsage) -> LLMResponse {
+	LLMResponse {
+		cache_creation_1h_input_tokens: None,
+		cache_creation_12h_input_tokens: None,
+		usage_lines: Vec::new(),
+		input_tokens: Some(usage.input_tokens as u64),
+		input_image_tokens: None,
+		input_text_tokens: None,
+		input_audio_tokens: None,
+		output_tokens: Some(usage.output_tokens as u64),
+		output_image_tokens: None,
+		output_text_tokens: None,
+		output_audio_tokens: None,
+		total_tokens: Some(usage.total_tokens as u64),
+		service_tier: None,
+		provider_model: None,
+		served_model: None,
+		response_id: None,
+		finish_reasons: None,
+		completion: None,
+		output_messages: None,
+		first_token: None,
+		last_token_at: None,
+		inter_chunk_latencies: TokenGapSummary::default(),
+		count_tokens: None,
+		pages: None,
+		audio_seconds: None,
+		reasoning_tokens: None,
+		cache_creation_input_tokens: None,
+		cached_input_tokens: usage
+			.input_token_details
+			.as_ref()
+			.and_then(|d| d.cached_tokens)
+			.map(|x| x as u64),
+	}
+}
+
+fn settle_realtime_usage(
+	usage: &RealtimeResponseUsage,
+	log: &AsyncLog<LLMInfo>,
+	session_budgets: Option<&WebSocketBudgetSession>,
+) -> Result<(), Error> {
+	let turn_response = realtime_llm_response(usage);
+	let mut captured_request = None;
+	log.non_atomic_mutate(|r| {
+		captured_request = Some(r.request.clone());
+		r.response = turn_response.clone();
+	});
+	if let Some(budgets) = session_budgets {
+		let turn_info = LLMInfo::new(
+			captured_request.unwrap_or_else(|| LLMRequest {
+				input_format: InputFormat::Realtime,
+				..Default::default()
+			}),
+			turn_response,
+		);
+		budgets.settle_and_check_turn(&turn_info)?;
+	}
+	Ok(())
 }
 
 struct EmitOutcome {
@@ -101,6 +187,7 @@ struct Parser<IO> {
 	log: AsyncLog<LLMInfo>,
 	input_format: Option<InputFormat>,
 	session_budgets: Option<WebSocketBudgetSession>,
+	pending_close_error: Option<Error>,
 }
 
 impl<IO> Parser<IO> {
@@ -259,40 +346,7 @@ impl<IO> Parser<IO> {
 						degraded: false,
 					};
 				};
-				let turn_response = LLMResponse {
-					cache_creation_1h_input_tokens: None,
-					cache_creation_12h_input_tokens: None,
-					usage_lines: Vec::new(),
-					input_tokens: Some(usage.input_tokens as u64),
-					input_image_tokens: None,
-					input_text_tokens: None,
-					input_audio_tokens: None,
-					output_tokens: Some(usage.output_tokens as u64),
-					output_image_tokens: None,
-					output_text_tokens: None,
-					output_audio_tokens: None,
-					total_tokens: Some(usage.total_tokens as u64),
-					service_tier: None,
-					provider_model: None,
-					served_model: None,
-					response_id: None,
-					finish_reasons: None,
-					completion: None,
-					output_messages: None,
-					first_token: None,
-					last_token_at: None,
-					inter_chunk_latencies: TokenGapSummary::default(),
-					count_tokens: None,
-					pages: None,
-					audio_seconds: None,
-					reasoning_tokens: None,
-					cache_creation_input_tokens: None,
-					cached_input_tokens: usage
-						.input_token_details
-						.as_ref()
-						.and_then(|d| d.cached_tokens)
-						.map(|x| x as u64),
-				};
+				let turn_response = realtime_llm_response(&usage);
 				let mut captured_request = None;
 				self.log.non_atomic_mutate(|r| {
 					captured_request = Some(r.request.clone());
@@ -317,32 +371,29 @@ impl<IO> Parser<IO> {
 		}
 	}
 
-	fn settle_and_check_turn(&self, turn_info: LLMInfo) -> std::io::Result<()> {
+	fn settle_and_check_turn(&self, turn_info: &LLMInfo) -> std::io::Result<()> {
 		let Some(session) = self.session_budgets.as_ref() else {
 			return Ok(());
 		};
-		let mut turn_ctx =
-			crate::cel::LLMContext::from_llm_info(turn_info, Some(session.catalog.as_ref()));
-		turn_ctx.credential_mode = Some(session.credential_mode);
-		turn_ctx.seat_id = session.seat_id.as_deref().map(crate::strng::new);
-		turn_ctx.spilled_over = session.spilled_over;
-		for budget in &session.budgets {
-			budget.settle_turn(&turn_ctx);
+		session.settle_and_check_turn(turn_info)
+	}
+
+	fn emit_policy_close_or_error(
+		&mut self,
+		buf: &mut ReadBuf<'_>,
+		orig: usize,
+		err: Error,
+	) -> std::io::Result<()> {
+		buf.set_filled(orig);
+		let reason = err.to_string();
+		let close_frame = policy_violation_close_frame_bytes(&reason);
+		if buf.remaining() >= close_frame.len() {
+			buf.put_slice(&close_frame);
+			self.pending_close_error = Some(err);
+			Ok(())
+		} else {
+			Err(err)
 		}
-		for budget in &session.budgets {
-			match budget.check_for_mode(session.credential_mode) {
-				Ok(Some(_exceeded)) => {
-					return Err(Error::other("budget exceeded"));
-				},
-				Ok(None) => {},
-				Err(err) => {
-					if session.has_blocking_budget() {
-						return Err(Error::other(err));
-					}
-				},
-			}
-		}
-		Ok(())
 	}
 }
 
@@ -381,6 +432,9 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 		cx: &mut Context<'_>,
 		buf: &mut ReadBuf<'_>,
 	) -> Poll<std::io::Result<()>> {
+		if let Some(err) = self.pending_close_error.take() {
+			return Poll::Ready(Err(err));
+		}
 		let orig = buf.filled().len();
 		ready!(Pin::new(&mut self.inner).poll_read(cx, buf)?);
 		if buf.filled().len() - orig == 0 {
@@ -397,10 +451,9 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 					metering_degraded = true;
 				}
 				if let Some(turn_info) = outcome.turn_info
-					&& let Err(err) = self.settle_and_check_turn(turn_info)
+					&& let Err(err) = self.settle_and_check_turn(&turn_info)
 				{
-					buf.set_filled(orig);
-					return Poll::Ready(Err(err));
+					return Poll::Ready(self.emit_policy_close_or_error(buf, orig, err));
 				}
 			}
 		}
@@ -410,8 +463,11 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 				.as_ref()
 				.is_some_and(WebSocketBudgetSession::has_blocking_budget)
 		{
-			buf.set_filled(orig);
-			return Poll::Ready(Err(Error::other("websocket metering degraded")));
+			return Poll::Ready(self.emit_policy_close_or_error(
+				buf,
+				orig,
+				Error::other("websocket metering degraded"),
+			));
 		}
 		Poll::Ready(Ok(()))
 	}
@@ -432,6 +488,7 @@ where
 		log,
 		input_format,
 		session_budgets: None,
+		pending_close_error: None,
 	}
 }
 
@@ -453,12 +510,44 @@ where
 		log,
 		input_format: Some(input_format),
 		session_budgets,
+		pending_close_error: None,
 	}
 }
 
 // ---------------------------------------------------------------------------
 // Guarded WebSocket realtime proxy
 // ---------------------------------------------------------------------------
+
+/// Encode an RFC 6455 unmasked server-to-client Close frame with status code `1008`
+/// (Policy Violation) and a UTF-8 reason truncated to fit the 125-byte control frame limit.
+fn policy_violation_close_frame_bytes(reason: &str) -> Bytes {
+	const MAX_REASON_BYTES: usize = 123;
+	let truncated = if reason.len() <= MAX_REASON_BYTES {
+		reason
+	} else {
+		let mut end = MAX_REASON_BYTES;
+		while !reason.is_char_boundary(end) {
+			end -= 1;
+		}
+		&reason[..end]
+	};
+	let mut payload = Vec::with_capacity(2 + truncated.len());
+	payload.extend_from_slice(&1008u16.to_be_bytes());
+	payload.extend_from_slice(truncated.as_bytes());
+	let mut encoder = WebsocketFrameEncoder::new();
+	let frame_info = FrameInfo {
+		opcode: Opcode::ConnectionClose,
+		payload_length: payload.len() as u64,
+		mask: None,
+		fin: true,
+		reserved: 0,
+	};
+	let header = encoder.start_frame(&frame_info);
+	let mut out = BytesMut::with_capacity(header.len() + payload.len());
+	out.extend_from_slice(&header);
+	out.extend_from_slice(&payload);
+	out.freeze()
+}
 
 /// Encode a WebSocket text frame (server-side, unmasked) containing `payload`.
 fn encode_ws_text_frame(payload: &[u8]) -> Bytes {
@@ -749,6 +838,12 @@ impl WsFrameAccumulator {
 ///   subsequent deltas for that response are dropped.
 /// - Preserves existing telemetry on `response.done`.
 /// - All non-text frames (audio, control, etc.) are forwarded immediately.
+enum GuardedProxyExit {
+	Clean,
+	FrameTooLarge,
+	PolicyViolation,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn guarded_realtime_proxy<C, S>(
 	client: C,
@@ -760,6 +855,42 @@ pub async fn guarded_realtime_proxy<C, S>(
 	req_headers: ::http::HeaderMap,
 	original: Option<std::sync::Arc<crate::cel::RequestSnapshot>>,
 	guardrail_log: crate::telemetry::log::GuardrailLog,
+) where
+	C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+	guarded_realtime_proxy_with_budgets(
+		client,
+		server,
+		frame_limit,
+		guard,
+		policy_client,
+		log,
+		req_headers,
+		original,
+		guardrail_log,
+		None,
+	)
+	.await;
+}
+
+/// A bidirectional guarded WebSocket proxy for the OpenAI Realtime API with optional
+/// per-turn budget settlement and enforcement.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "matches guarded_realtime_proxy parameter surface during budget rollout"
+)]
+pub async fn guarded_realtime_proxy_with_budgets<C, S>(
+	client: C,
+	server: S,
+	frame_limit: usize,
+	guard: PromptGuard,
+	policy_client: PolicyClient,
+	log: AsyncLog<LLMInfo>,
+	req_headers: ::http::HeaderMap,
+	original: Option<std::sync::Arc<crate::cel::RequestSnapshot>>,
+	guardrail_log: crate::telemetry::log::GuardrailLog,
+	session_budgets: Option<WebSocketBudgetSession>,
 ) where
 	C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -779,6 +910,9 @@ pub async fn guarded_realtime_proxy<C, S>(
 	let request_guardrail_log = guardrail_log.clone();
 	let log_clone = log.clone();
 	let original_clone = original.clone();
+	let has_blocking_budget = session_budgets
+		.as_ref()
+		.is_some_and(WebSocketBudgetSession::has_blocking_budget);
 
 	let client_to_server = {
 		let server_tx = server_tx.clone();
@@ -794,7 +928,10 @@ pub async fn guarded_realtime_proxy<C, S>(
 				};
 				accum.push(&read_buf[..n]);
 
-				for frame in accum.drain_frames()? {
+				let Ok(frames) = accum.drain_frames() else {
+					return GuardedProxyExit::FrameTooLarge;
+				};
+				for frame in frames {
 					match frame {
 						WsCompletedFrame::Text { raw, payload } => {
 							if let Ok(text) = std::str::from_utf8(&payload)
@@ -838,7 +975,7 @@ pub async fn guarded_realtime_proxy<C, S>(
 					}
 				}
 			}
-			Ok(())
+			GuardedProxyExit::Clean
 		}
 	};
 
@@ -864,13 +1001,35 @@ pub async fn guarded_realtime_proxy<C, S>(
 					Ok(n) => n,
 				};
 				accum.push(&read_buf[..n]);
+				let drained = accum.drain_frames_recovering();
+				if drained.degraded && has_blocking_budget {
+					let _ = client_tx
+						.send(policy_violation_close_frame_bytes(
+							"websocket metering degraded",
+						))
+						.await;
+					return GuardedProxyExit::PolicyViolation;
+				}
+				if drained.oversized {
+					return GuardedProxyExit::FrameTooLarge;
+				}
 
-				for frame in accum.drain_frames()? {
+				for frame in drained.frames {
 					match frame {
 						WsCompletedFrame::Text { raw, payload } => {
-							let event = std::str::from_utf8(&payload)
-								.ok()
-								.and_then(|s| serde_json::from_str::<RealtimeServerEvent>(s).ok());
+							let Ok(text) = std::str::from_utf8(&payload) else {
+								if has_blocking_budget {
+									let _ = client_tx
+										.send(policy_violation_close_frame_bytes(
+											"websocket metering degraded",
+										))
+										.await;
+									return GuardedProxyExit::PolicyViolation;
+								}
+								let _ = client_tx.send(raw).await;
+								continue;
+							};
+							let event = serde_json::from_str::<RealtimeServerEvent>(text).ok();
 
 							match event {
 								Some(RealtimeServerEvent::ResponseOutputTextDelta(ref delta_event)) => {
@@ -939,49 +1098,57 @@ pub async fn guarded_realtime_proxy<C, S>(
 									}
 								},
 								Some(RealtimeServerEvent::ResponseDone(ref done_event)) => {
-									if let Some(usage) = done_event.response.usage.as_ref() {
-										let usage_clone = usage.clone();
-										log_clone.non_atomic_mutate(|r| {
-											r.response = LLMResponse {
-												cache_creation_1h_input_tokens: None,
-												cache_creation_12h_input_tokens: None,
-												usage_lines: Vec::new(),
-												input_tokens: Some(usage_clone.input_tokens as u64),
-												input_image_tokens: None,
-												input_text_tokens: None,
-												input_audio_tokens: None,
-												output_tokens: Some(usage_clone.output_tokens as u64),
-												output_image_tokens: None,
-												output_text_tokens: None,
-												output_audio_tokens: None,
-												total_tokens: Some(usage_clone.total_tokens as u64),
-												service_tier: None,
-												provider_model: None,
-												served_model: None,
-												response_id: None,
-												finish_reasons: None,
-												completion: None,
-												output_messages: None,
-												first_token: None,
-												last_token_at: None,
-												inter_chunk_latencies: TokenGapSummary::default(),
-												count_tokens: None,
-												pages: None,
-												audio_seconds: None,
-												reasoning_tokens: None,
-												cache_creation_input_tokens: None,
-												cached_input_tokens: usage_clone
-													.input_token_details
-													.as_ref()
-													.and_then(|d| d.cached_tokens)
-													.map(|x| x as u64),
-											}
-										});
+									if let Some(usage) = done_event.response.usage.as_ref()
+										&& settle_realtime_usage(usage, &log_clone, session_budgets.as_ref()).is_err()
+									{
+										let _ = client_tx
+											.send(policy_violation_close_frame_bytes("budget exceeded"))
+											.await;
+										return GuardedProxyExit::PolicyViolation;
 									}
 									let _ = client_tx.send(raw).await;
 								},
-								_ => {
+								Some(_) => {
 									let _ = client_tx.send(raw).await;
+								},
+								None => match serde_json::from_str::<EventTypeEnvelope<'_>>(text) {
+									Ok(envelope) if envelope.event_type.as_ref() == "response.done" => {
+										if let Ok(typed) = serde_json::from_str::<ResponseDoneEvent>(text) {
+											if let Some(usage) = typed.response.usage.as_ref()
+												&& settle_realtime_usage(usage, &log_clone, session_budgets.as_ref())
+													.is_err()
+											{
+												let _ = client_tx
+													.send(policy_violation_close_frame_bytes("budget exceeded"))
+													.await;
+												return GuardedProxyExit::PolicyViolation;
+											}
+											let _ = client_tx.send(raw).await;
+										} else if has_blocking_budget {
+											let _ = client_tx
+												.send(policy_violation_close_frame_bytes(
+													"websocket metering degraded",
+												))
+												.await;
+											return GuardedProxyExit::PolicyViolation;
+										} else {
+											let _ = client_tx.send(raw).await;
+										}
+									},
+									Ok(_) => {
+										let _ = client_tx.send(raw).await;
+									},
+									Err(_) if has_blocking_budget => {
+										let _ = client_tx
+											.send(policy_violation_close_frame_bytes(
+												"websocket metering degraded",
+											))
+											.await;
+										return GuardedProxyExit::PolicyViolation;
+									},
+									Err(_) => {
+										let _ = client_tx.send(raw).await;
+									},
 								},
 							}
 						},
@@ -991,7 +1158,7 @@ pub async fn guarded_realtime_proxy<C, S>(
 					}
 				}
 			}
-			Ok(())
+			GuardedProxyExit::Clean
 		}
 	};
 
@@ -1004,6 +1171,7 @@ pub async fn guarded_realtime_proxy<C, S>(
 				break;
 			}
 		}
+		let _ = client_writer_io.flush().await;
 	});
 
 	let server_writer_join = tokio::spawn(async move {
@@ -1012,16 +1180,23 @@ pub async fn guarded_realtime_proxy<C, S>(
 				break;
 			}
 		}
+		let _ = server_writer_io.flush().await;
 	});
 
 	// Exit when either reader closes; then wait for writers to drain remaining frames.
-	let result: Result<(), FrameTooLarge> = tokio::select! {
-		result = client_to_server => result,
-		result = server_to_client => result,
+	let exit = tokio::select! {
+		exit = client_to_server => exit,
+		exit = server_to_client => exit,
 	};
-	if result.is_err() {
-		client_writer_join.abort();
-		server_writer_join.abort();
+	match exit {
+		GuardedProxyExit::Clean => {},
+		GuardedProxyExit::FrameTooLarge => {
+			client_writer_join.abort();
+			server_writer_join.abort();
+		},
+		GuardedProxyExit::PolicyViolation => {
+			server_writer_join.abort();
+		},
 	}
 	let _ = tokio::join!(client_writer_join, server_writer_join);
 }
@@ -1498,6 +1673,15 @@ mod tests {
 			.unwrap();
 		drop(server_io);
 
+		let n2 = wrapped
+			.read(&mut buf)
+			.await
+			.expect("close frame precedes error");
+		assert_eq!(
+			&buf[..n2],
+			policy_violation_close_frame_bytes("budget exceeded").as_ref()
+		);
+
 		let err = wrapped
 			.read(&mut buf)
 			.await
@@ -1561,5 +1745,262 @@ mod tests {
 			err.to_string().contains("websocket metering degraded"),
 			"{err}"
 		);
+		assert_eq!(
+			drained,
+			policy_violation_close_frame_bytes("websocket metering degraded").as_ref()
+		);
+	}
+
+	fn assert_policy_violation_close_frame(bytes: &[u8], expected_reason: &str) {
+		assert!(bytes.len() >= 4, "close frame too short: {bytes:?}");
+		assert_eq!(bytes[0], 0x88, "expected FIN + Close opcode");
+		let payload_len = (bytes[1] & 0x7f) as usize;
+		assert_eq!(bytes[1] & 0x80, 0, "server close frame must be unmasked");
+		assert_eq!(bytes.len(), 2 + payload_len);
+		assert_eq!(&bytes[2..4], &1008u16.to_be_bytes());
+		assert_eq!(std::str::from_utf8(&bytes[4..]).unwrap(), expected_reason);
+	}
+
+	#[tokio::test]
+	async fn parser_emits_policy_violation_close_frame_and_truncates_long_reason() {
+		let long_reason = "ä".repeat(80);
+		let encoded = policy_violation_close_frame_bytes(&long_reason);
+		assert_eq!(encoded[0], 0x88);
+		let payload_len = (encoded[1] & 0x7f) as usize;
+		assert!(payload_len <= 125);
+		assert_eq!(&encoded[2..4], &1008u16.to_be_bytes());
+		assert!(std::str::from_utf8(&encoded[4..]).is_ok());
+
+		// If the caller's ReadBuf is smaller than the close frame, poll_read returns the error directly.
+		let (mut server_io, client_io) = tokio::io::duplex(8192);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			10,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+		let turn = serde_json::json!({
+			"type": "response.completed",
+			"response": {
+				"id": "resp_small_buf",
+				"model": "gpt-5",
+				"usage": { "input_tokens": 10, "output_tokens": 10, "total_tokens": 20 }
+			}
+		});
+		server_io
+			.write_all(&encode_ws_text_frame(turn.to_string().as_bytes()))
+			.await
+			.unwrap();
+		drop(server_io);
+
+		let mut wrapped = parser_for_session(
+			client_io,
+			log,
+			64 * 1024,
+			InputFormat::Responses,
+			Some(session),
+		)
+		.await;
+		let mut tiny = [0u8; 4];
+		let err = loop {
+			match wrapped.read(&mut tiny).await {
+				Ok(0) => panic!("expected budget exceeded error before EOF"),
+				Ok(_) => continue,
+				Err(err) => break err,
+			}
+		};
+		assert!(err.to_string().contains("budget exceeded"), "{err}");
+	}
+
+	#[tokio::test]
+	async fn guarded_realtime_settles_response_done_and_terminates_both_directions_with_close_frame()
+	{
+		let (mut client_app, client_proxy) = tokio::io::duplex(16384);
+		let (server_proxy, mut server_app) = tokio::io::duplex(16384);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Realtime,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-realtime"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			100,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+		let pi = crate::test_helpers::proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.pi;
+		let empty_guard = || PromptGuard {
+			streaming: crate::llm::policy::PromptGuardStreamingMode::Enabled,
+			request: Vec::new(),
+			response: Vec::new(),
+		};
+		let proxy_task = tokio::spawn(guarded_realtime_proxy_with_budgets(
+			client_proxy,
+			server_proxy,
+			64 * 1024,
+			empty_guard(),
+			PolicyClient::new(pi),
+			log.clone(),
+			::http::HeaderMap::new(),
+			None,
+			crate::telemetry::log::GuardrailLog::default(),
+			Some(session),
+		));
+
+		let turn1 = serde_json::json!({
+			"type": "response.done",
+			"event_id": "evt_1",
+			"response": {
+				"id": "resp_rt_1",
+				"object": "realtime.response",
+				"status": "completed",
+				"output": [],
+				"usage": {
+					"input_tokens": 40,
+					"output_tokens": 20,
+					"total_tokens": 60
+				}
+			}
+		});
+		let turn1_frame = encode_ws_text_frame(turn1.to_string().as_bytes());
+		server_app.write_all(&turn1_frame).await.unwrap();
+
+		let mut client_buf = vec![0u8; 8192];
+		let n1 = client_app.read(&mut client_buf).await.unwrap();
+		assert_eq!(&client_buf[..n1], turn1_frame.as_ref());
+
+		let turn2 = serde_json::json!({
+			"type": "response.done",
+			"event_id": "evt_2",
+			"response": {
+				"id": "resp_rt_2",
+				"object": "realtime.response",
+				"status": "completed",
+				"output": [],
+				"usage": {
+					"input_tokens": 30,
+					"output_tokens": 25,
+					"total_tokens": 55
+				}
+			}
+		});
+		let turn3 = serde_json::json!({
+			"type": "response.output_text.delta",
+			"delta": "should never be forwarded"
+		});
+		server_app
+			.write_all(&encode_ws_text_frame(turn2.to_string().as_bytes()))
+			.await
+			.unwrap();
+		server_app
+			.write_all(&encode_ws_text_frame(turn3.to_string().as_bytes()))
+			.await
+			.unwrap();
+
+		let mut remaining_client = Vec::new();
+		client_app.read_to_end(&mut remaining_client).await.unwrap();
+		assert_policy_violation_close_frame(&remaining_client, "budget exceeded");
+
+		// Both directions must be closed once the close frame is emitted.
+		let mut server_drain = Vec::new();
+		server_app.read_to_end(&mut server_drain).await.unwrap();
+		assert!(server_drain.is_empty());
+
+		proxy_task.await.unwrap();
+
+		let status = policy.status(Some("ws-tenant")).unwrap();
+		assert_eq!(status.budgets[0].usage.used, "115");
+		assert!(status.budgets[0].usage.exceeded);
+	}
+
+	#[tokio::test]
+	async fn guarded_realtime_terminates_with_close_frame_on_degraded_metering() {
+		let (mut client_app, client_proxy) = tokio::io::duplex(16384);
+		let (server_proxy, mut server_app) = tokio::io::duplex(16384);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Realtime,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			1000,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+		let pi = crate::test_helpers::proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.pi;
+		let proxy_task = tokio::spawn(guarded_realtime_proxy_with_budgets(
+			client_proxy,
+			server_proxy,
+			128,
+			PromptGuard {
+				streaming: crate::llm::policy::PromptGuardStreamingMode::Enabled,
+				request: Vec::new(),
+				response: Vec::new(),
+			},
+			PolicyClient::new(pi),
+			log,
+			::http::HeaderMap::new(),
+			None,
+			crate::telemetry::log::GuardrailLog::default(),
+			Some(session),
+		));
+
+		let oversized = serde_json::json!({
+			"type": "response.output_text.delta",
+			"delta": "z".repeat(512),
+		})
+		.to_string();
+		server_app
+			.write_all(&encode_ws_text_frame(oversized.as_bytes()))
+			.await
+			.unwrap();
+
+		let mut client_drained = Vec::new();
+		client_app.read_to_end(&mut client_drained).await.unwrap();
+		assert_policy_violation_close_frame(&client_drained, "websocket metering degraded");
+
+		let mut server_drain = Vec::new();
+		server_app.read_to_end(&mut server_drain).await.unwrap();
+		assert!(server_drain.is_empty());
+
+		proxy_task.await.unwrap();
 	}
 }

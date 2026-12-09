@@ -57,7 +57,7 @@ impl Provider {
 
 pub fn path_suffix(route: RouteType) -> Option<&'static str> {
 	match route {
-		RouteType::Responses | RouteType::Realtime => Some("/responses"),
+		RouteType::Responses => Some("/responses"),
 		_ => None,
 	}
 }
@@ -101,9 +101,9 @@ mod tests {
 	}
 
 	#[test]
-	fn path_suffix_allows_only_responses_and_realtime() {
+	fn path_suffix_allows_only_responses() {
 		assert_eq!(path_suffix(RouteType::Responses), Some("/responses"));
-		assert_eq!(path_suffix(RouteType::Realtime), Some("/responses"));
+		assert_eq!(path_suffix(RouteType::Realtime), None);
 		assert_eq!(path_suffix(RouteType::Embeddings), None);
 		assert_eq!(path_suffix(RouteType::Rerank), None);
 		assert_eq!(path_suffix(RouteType::Completions), None);

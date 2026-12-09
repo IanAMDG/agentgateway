@@ -129,24 +129,66 @@ impl AIBackend {
 	}
 
 	/// Returns true if any provider in this backend uses `SubscriptionPassthrough` auth,
+	/// checking inline provider policies, sub-backend policies in `binds`, and `parent_backend_auth`.
+	pub fn has_subscription_passthrough_with_parent(
+		&self,
+		binds: &crate::store::BindStore,
+		backend_name: &crate::types::agent::ResourceName,
+		parent_backend_auth: Option<&BackendAuth>,
+	) -> bool {
+		self.providers.any(|provider| {
+			Self::effective_provider_subscription_passthrough(
+				provider,
+				binds,
+				backend_name,
+				parent_backend_auth,
+			)
+			.is_some()
+		})
+	}
+
+	/// Returns true if any provider in this backend uses `SubscriptionPassthrough` auth,
 	/// checking both inline provider policies and sub-backend policies in `binds`.
 	pub fn has_subscription_passthrough(
 		&self,
 		binds: &crate::store::BindStore,
 		backend_name: &crate::types::agent::ResourceName,
 	) -> bool {
+		self.has_subscription_passthrough_with_parent(binds, backend_name, None)
+	}
+
+	/// Collects the effective `SubscriptionPassthroughAuth` configuration for every provider in
+	/// this backend, resolving sub-backend / inline provider auth over `parent_backend_auth`.
+	pub fn subscription_auth_configs_with_parent(
+		&self,
+		binds: &crate::store::BindStore,
+		backend_name: &crate::types::agent::ResourceName,
+		parent_backend_auth: Option<&BackendAuth>,
+	) -> Vec<crate::http::auth::SubscriptionPassthroughAuth> {
+		let mut configs = Vec::new();
 		self.providers.any(|provider| {
-			Self::provider_subscription_passthrough(provider, binds, backend_name).is_some()
-		})
+			if let Some(cfg) = Self::effective_provider_subscription_passthrough(
+				provider,
+				binds,
+				backend_name,
+				parent_backend_auth,
+			) {
+				configs.push(cfg);
+			}
+			false
+		});
+		configs
 	}
 
 	/// Collects all header names associated with `SubscriptionPassthrough` across every
 	/// provider in this backend (including configured `source_header`, `strip_gateway_headers`,
-	/// `passthrough_headers`, `pool_mode_header`, and `seat_id_header`, plus defaults).
-	pub fn subscription_strip_headers(
+	/// `passthrough_headers`, `pool_mode_header`, and `seat_id_header`, plus defaults),
+	/// resolving provider auth over `parent_backend_auth`.
+	pub fn subscription_strip_headers_with_parent(
 		&self,
 		binds: &crate::store::BindStore,
 		backend_name: &crate::types::agent::ResourceName,
+		parent_backend_auth: Option<&BackendAuth>,
 	) -> Vec<HeaderName> {
 		let mut headers = Vec::new();
 		let mut push_unique = |name: HeaderName| {
@@ -163,31 +205,43 @@ impl AIBackend {
 		] {
 			push_unique(HeaderName::from_static(default));
 		}
-		self.providers.any(|provider| {
-			if let Some(cfg) = Self::provider_subscription_passthrough(provider, binds, backend_name) {
-				push_unique(cfg.source_header);
-				for h in cfg.strip_gateway_headers {
-					push_unique(h);
-				}
-				for h in cfg.passthrough_headers {
-					push_unique(h);
-				}
-				if let Some(h) = cfg.pool_mode_header {
-					push_unique(h);
-				}
-				if let Some(h) = cfg.seat_id_header {
-					push_unique(h);
-				}
+		for cfg in self.subscription_auth_configs_with_parent(binds, backend_name, parent_backend_auth)
+		{
+			push_unique(cfg.source_header);
+			for h in cfg.strip_gateway_headers {
+				push_unique(h);
 			}
-			false
-		});
+			for h in cfg.passthrough_headers {
+				push_unique(h);
+			}
+			if let Some(h) = cfg.pool_mode_header {
+				push_unique(h);
+			}
+			if let Some(h) = cfg.seat_id_header {
+				push_unique(h);
+			}
+		}
 		headers
 	}
 
-	fn provider_subscription_passthrough(
+	/// Collects all header names associated with `SubscriptionPassthrough` across every
+	/// provider in this backend (including configured `source_header`, `strip_gateway_headers`,
+	/// `passthrough_headers`, `pool_mode_header`, and `seat_id_header`, plus defaults).
+	pub fn subscription_strip_headers(
+		&self,
+		binds: &crate::store::BindStore,
+		backend_name: &crate::types::agent::ResourceName,
+	) -> Vec<HeaderName> {
+		self.subscription_strip_headers_with_parent(binds, backend_name, None)
+	}
+
+	/// Resolves the effective `SubscriptionPassthroughAuth` for a single provider, preferring
+	/// sub-backend / inline provider `backend_auth` over `parent_backend_auth`.
+	pub fn effective_provider_subscription_passthrough(
 		provider: &NamedAIProvider,
 		binds: &crate::store::BindStore,
 		backend_name: &crate::types::agent::ResourceName,
+		parent_backend_auth: Option<&BackendAuth>,
 	) -> Option<crate::http::auth::SubscriptionPassthroughAuth> {
 		let sub_backend_name = crate::types::agent::BackendTargetRef::Backend {
 			name: backend_name.name.as_ref(),
@@ -195,12 +249,14 @@ impl AIBackend {
 			section: Some(provider.name.as_ref()),
 			kind: backend_name.kind.as_deref(),
 		};
-		let policies = binds.sub_backend_policies(sub_backend_name, Some(&provider.inline_policies));
-		match policies.backend_auth {
+		let sub_policies =
+			binds.sub_backend_policies(sub_backend_name, Some(&provider.inline_policies));
+		let effective_auth = sub_policies.backend_auth.as_ref().or(parent_backend_auth);
+		match effective_auth {
 			Some(BackendAuth {
 				kind: Some(BackendAuthKind::SubscriptionPassthrough(cfg)),
 				..
-			}) => Some(*cfg),
+			}) => Some((**cfg).clone()),
 			_ => None,
 		}
 	}
@@ -1445,6 +1501,12 @@ impl AIProvider {
 		connection_target: Option<&mut Target>,
 		catalog: agent_llm::model_catalog::Catalog<'_>,
 	) -> anyhow::Result<()> {
+		if matches!(self, AIProvider::Codex(_)) && route_type == RouteType::Realtime {
+			return Err(
+				AIError::UnsupportedConversion(strng::literal!("codex does not support realtime routes"))
+					.into(),
+			);
+		}
 		let bedrock_endpoint = match self {
 			AIProvider::Bedrock(p) => Some(p.resolve_endpoint(
 				route_type,
@@ -1505,6 +1567,12 @@ impl AIProvider {
 		has_host_override: bool,
 		bedrock_endpoint: Option<bedrock::BedrockEndpoint>,
 	) -> anyhow::Result<()> {
+		if matches!(self, AIProvider::Codex(_)) && route_type == RouteType::Realtime {
+			return Err(
+				AIError::UnsupportedConversion(strng::literal!("codex does not support realtime routes"))
+					.into(),
+			);
+		}
 		if matches!(route_type, RouteType::Passthrough | RouteType::Detect) {
 			if matches!(self, AIProvider::Codex(_)) {
 				let current_path = req.uri().path();
@@ -3895,6 +3963,14 @@ fn is_allowed_codex_passthrough_path(path: &str) -> bool {
 	if !matches_prefix {
 		return false;
 	}
+	if path.contains('\\')
+		|| path
+			.as_bytes()
+			.windows(3)
+			.any(|w| w.eq_ignore_ascii_case(b"%2f") || w.eq_ignore_ascii_case(b"%5c"))
+	{
+		return false;
+	}
 	!path.split('/').any(|seg| {
 		seg == ".."
 			|| seg.eq_ignore_ascii_case("%2e%2e")
@@ -4520,5 +4596,241 @@ mod codex_and_backend_tests {
 			codex_provider.render_rerank_request(&rerank_req),
 			Err(AIError::UnsupportedConversion(_))
 		));
+	}
+
+	#[test]
+	fn codex_rejects_realtime_routes() {
+		let codex_provider = AIProvider::Codex(codex::Provider::default());
+		for (has_host_override, path_override) in [
+			(false, None),
+			(true, None),
+			(false, Some("/backend-api/codex/responses")),
+		] {
+			let mut req = ::http::Request::builder()
+				.method("GET")
+				.uri("http://lo/v1/realtime?model=gpt-5")
+				.body(Body::empty())
+				.unwrap();
+			let err = codex_provider
+				.setup_request(
+					&mut req,
+					RouteType::Realtime,
+					None,
+					path_override,
+					None,
+					has_host_override,
+					None,
+					None,
+				)
+				.unwrap_err();
+			assert!(
+				matches!(
+					err.downcast_ref::<AIError>(),
+					Some(AIError::UnsupportedConversion(_))
+				),
+				"expected UnsupportedConversion, got {err}"
+			);
+		}
+
+		let mut direct_req = ::http::Request::builder()
+			.method("GET")
+			.uri("http://lo/v1/realtime")
+			.body(Body::empty())
+			.unwrap();
+		let err = codex_provider
+			.set_default_path(&mut direct_req, RouteType::Realtime, None, None, true, None)
+			.unwrap_err();
+		assert!(matches!(
+			err.downcast_ref::<AIError>(),
+			Some(AIError::UnsupportedConversion(_))
+		));
+	}
+
+	#[test]
+	fn codex_passthrough_rejects_encoded_slashes_and_backslashes() {
+		assert!(is_allowed_codex_passthrough_path("/backend-api/codex"));
+		assert!(is_allowed_codex_passthrough_path(
+			"/backend-api/codex/responses/compact"
+		));
+
+		for raw_path in [
+			"/backend-api/codex/..%2fconversation",
+			"/backend-api/codex/%2e%2e%2Fconversation",
+			"/backend-api/codex/responses%2fcompact",
+			"/backend-api/codex/..%5cconversation",
+			"/backend-api/codex/%2e%2e%5Cconversation",
+			r"/backend-api/codex/..\conversation",
+			r"/backend-api/codex/responses\compact",
+		] {
+			assert!(
+				!is_allowed_codex_passthrough_path(raw_path),
+				"expected {raw_path} to be rejected by allow-list"
+			);
+		}
+
+		let codex_provider = AIProvider::Codex(codex::Provider::default());
+		for uri in [
+			"http://lo/backend-api/codex/..%2fconversation",
+			"http://lo/backend-api/codex/%2e%2e%2Fconversation",
+			"http://lo/backend-api/codex/..%5cconversation",
+			"http://lo/backend-api/codex/%2e%2e%5Cconversation",
+		] {
+			let mut req = ::http::Request::builder()
+				.method("GET")
+				.uri(uri)
+				.body(Body::empty())
+				.unwrap();
+			let err = codex_provider
+				.setup_request(
+					&mut req,
+					RouteType::Passthrough,
+					None,
+					None,
+					None,
+					false,
+					None,
+					None,
+				)
+				.unwrap_err();
+			assert!(matches!(
+				err.downcast_ref::<AIError>(),
+				Some(AIError::UnsupportedConversion(_))
+			));
+		}
+	}
+
+	#[test]
+	fn subscription_helpers_inherit_parent_auth_and_respect_provider_vault_override() {
+		let parent_sub_auth = SubscriptionPassthroughAuth {
+			source_header: HeaderName::from_static("x-parent-token"),
+			strip_gateway_headers: vec![HeaderName::from_static("x-parent-gw")],
+			passthrough_headers: vec![HeaderName::from_static("x-parent-pass")],
+			pool_mode_header: Some(HeaderName::from_static("x-parent-mode")),
+			seat_id_header: Some(HeaderName::from_static("x-parent-seat")),
+			..Default::default()
+		};
+		let parent_auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+			parent_sub_auth.clone(),
+		)));
+
+		let inherited_provider = named_openai("inherited", Vec::new());
+		let inline_vault_provider = named_openai(
+			"vault-inline",
+			vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::Key {
+					value: crate::http::auth::BackendAuthValue::Static("sk-inline-vault".into()),
+					location: None,
+				},
+			))],
+		);
+		let sub_vault_provider = named_openai("vault-sub", Vec::new());
+
+		let backend_name = ResourceName::new("llm".into(), "default".into());
+		let mut binds = BindStore::default();
+		binds.insert_policy(TargetedPolicy {
+			key: "sub-vault-auth".into(),
+			name: None,
+			creation_timestamp: 0,
+			inheritance: Default::default(),
+			target: PolicyTarget::Backend(BackendTarget::Backend {
+				name: "llm".into(),
+				namespace: "default".into(),
+				section: Some("vault-sub".into()),
+				kind: None,
+			}),
+			policy: BackendTrafficPolicy::BackendAuth(BackendAuth::new(BackendAuthKind::Key {
+				value: crate::http::auth::BackendAuthValue::Static("sk-sub-vault".into()),
+				location: None,
+			}))
+			.into(),
+		});
+
+		assert!(
+			AIBackend::effective_provider_subscription_passthrough(
+				&inherited_provider,
+				&binds,
+				&backend_name,
+				Some(&parent_auth),
+			)
+			.is_some()
+		);
+		assert!(
+			AIBackend::effective_provider_subscription_passthrough(
+				&inline_vault_provider,
+				&binds,
+				&backend_name,
+				Some(&parent_auth),
+			)
+			.is_none()
+		);
+		assert!(
+			AIBackend::effective_provider_subscription_passthrough(
+				&sub_vault_provider,
+				&binds,
+				&backend_name,
+				Some(&parent_auth),
+			)
+			.is_none()
+		);
+
+		let mixed_backend = AIBackend::new(EndpointSet::new(vec![vec![
+			("inherited".into(), inherited_provider),
+			("vault-inline".into(), inline_vault_provider.clone()),
+			("vault-sub".into(), sub_vault_provider.clone()),
+		]]));
+
+		assert!(mixed_backend.has_subscription_passthrough_with_parent(
+			&binds,
+			&backend_name,
+			Some(&parent_auth)
+		));
+		let configs = mixed_backend.subscription_auth_configs_with_parent(
+			&binds,
+			&backend_name,
+			Some(&parent_auth),
+		);
+		assert_eq!(configs.len(), 1);
+		assert_eq!(configs[0].source_header, parent_sub_auth.source_header);
+
+		let stripped = mixed_backend.subscription_strip_headers_with_parent(
+			&binds,
+			&backend_name,
+			Some(&parent_auth),
+		);
+		for expected in [
+			"x-parent-token",
+			"x-parent-gw",
+			"x-parent-pass",
+			"x-parent-mode",
+			"x-parent-seat",
+		] {
+			assert!(stripped.contains(&HeaderName::from_static(expected)));
+		}
+
+		// When every provider overrides parent subscription auth with a vault key,
+		// parent subscription passthrough is not active and its custom headers are not added.
+		let all_vault_backend = AIBackend::new(EndpointSet::new(vec![vec![
+			("vault-inline".into(), inline_vault_provider),
+			("vault-sub".into(), sub_vault_provider),
+		]]));
+		assert!(!all_vault_backend.has_subscription_passthrough_with_parent(
+			&binds,
+			&backend_name,
+			Some(&parent_auth)
+		));
+		assert!(
+			all_vault_backend
+				.subscription_auth_configs_with_parent(&binds, &backend_name, Some(&parent_auth))
+				.is_empty()
+		);
+		let vault_stripped = all_vault_backend.subscription_strip_headers_with_parent(
+			&binds,
+			&backend_name,
+			Some(&parent_auth),
+		);
+		assert!(!vault_stripped.contains(&HeaderName::from_static("x-parent-token")));
+		assert!(vault_stripped.contains(&HeaderName::from_static(
+			crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR
+		)));
 	}
 }
