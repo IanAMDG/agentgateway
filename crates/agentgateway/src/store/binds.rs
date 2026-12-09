@@ -585,6 +585,8 @@ impl LLMRequestPolicies {
 			} else {
 				preferred.routes.clone()
 			},
+			allow_responses_websocket: preferred.allow_responses_websocket
+				|| fallback.allow_responses_websocket,
 		})
 	}
 }

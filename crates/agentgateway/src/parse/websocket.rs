@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::io::{Error, IoSlice};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use async_openai::types::realtime::{
@@ -11,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder, WebsocketFrameEvent};
 
 use crate::llm::policy::PromptGuard;
-use crate::llm::{LLMInfo, LLMResponse, TokenGapSummary};
+use crate::llm::{InputFormat, LLMInfo, LLMRequest, LLMResponse, TokenGapSummary};
 use crate::proxy::httpproxy::PolicyClient;
 use crate::telemetry::log::AsyncLog;
 
@@ -28,9 +30,13 @@ pub struct ResponseResource {
 }
 
 #[derive(Debug, Deserialize)]
+struct EventTypeEnvelope<'a> {
+	#[serde(borrow, rename = "type")]
+	event_type: Cow<'a, str>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ResponsesWsTerminalEvent {
-	#[serde(rename = "type")]
-	event_type: String,
 	response: ResponsesWsResponse,
 }
 
@@ -66,105 +72,277 @@ fn accumulate_tokens(dst: &mut Option<u64>, add: Option<u64>) {
 	}
 }
 
+/// Per-session budget enforcement context for long-lived Responses or Realtime WebSockets.
+pub struct WebSocketBudgetSession {
+	pub budgets: Vec<crate::http::budget::BudgetSettlement>,
+	pub catalog: Arc<crate::llm::catalog::ModelCatalog>,
+	pub credential_mode: crate::llm::CredentialBillingMode,
+	pub seat_id: Option<String>,
+	pub spilled_over: bool,
+}
+
+impl WebSocketBudgetSession {
+	fn has_blocking_budget(&self) -> bool {
+		self
+			.budgets
+			.iter()
+			.any(|budget| budget.has_blocking_for_mode(self.credential_mode))
+	}
+}
+
+struct EmitOutcome {
+	turn_info: Option<LLMInfo>,
+	degraded: bool,
+}
+
 struct Parser<IO> {
 	inner: IO,
-	frames: Option<WsFrameAccumulator>,
+	frames: WsFrameAccumulator,
 	log: AsyncLog<LLMInfo>,
+	input_format: Option<InputFormat>,
+	session_budgets: Option<WebSocketBudgetSession>,
 }
 
 impl<IO> Parser<IO> {
-	fn emit(&self, data: Bytes) {
-		let Ok(data) = str::from_utf8(&data) else {
-			return;
-		};
-		if data.contains("response.completed")
-			|| data.contains("response.incomplete")
-			|| data.contains("response.failed")
-		{
-			let Ok(typed) = serde_json::from_str::<ResponsesWsTerminalEvent>(data) else {
-				return;
-			};
-			if !matches!(
-				typed.event_type.as_str(),
-				"response.completed" | "response.incomplete" | "response.failed"
-			) {
-				return;
-			}
-			self.log.non_atomic_mutate(|r| {
-				if let Some(id) = typed.response.id.as_deref().filter(|s| !s.is_empty()) {
-					r.response.response_id = Some(crate::strng::new(id));
-				}
-				if let Some(model) = typed.response.model.as_deref().filter(|s| !s.is_empty()) {
-					r.response.provider_model = Some(crate::strng::new(model));
-				}
-				if let Some(usage) = typed.response.usage.as_ref() {
-					accumulate_tokens(&mut r.response.input_tokens, usage.input_tokens);
-					accumulate_tokens(&mut r.response.output_tokens, usage.output_tokens);
-					accumulate_tokens(&mut r.response.total_tokens, usage.total_tokens);
-					accumulate_tokens(
-						&mut r.response.cached_input_tokens,
-						usage
-							.input_tokens_details
-							.as_ref()
-							.and_then(|d| d.cached_tokens),
-					);
-					accumulate_tokens(
-						&mut r.response.reasoning_tokens,
-						usage
-							.output_tokens_details
-							.as_ref()
-							.and_then(|d| d.reasoning_tokens),
-					);
-				}
-			});
-			return;
+	fn resolve_input_format(&mut self) -> InputFormat {
+		if let Some(fmt) = self.input_format {
+			return fmt;
 		}
-		if data.contains("response.done") {
-			let Ok(typed) = serde_json::from_str::<ResponseDoneEvent>(data) else {
-				return;
+		if let Some(info) = self.log.load_clone() {
+			let fmt = info.request.input_format;
+			self.input_format = Some(fmt);
+			return fmt;
+		}
+		InputFormat::Realtime
+	}
+
+	fn emit(&mut self, data: Bytes) -> EmitOutcome {
+		let Ok(data) = str::from_utf8(&data) else {
+			return EmitOutcome {
+				turn_info: None,
+				degraded: true,
 			};
-			if let Some(usage) = typed.response.usage {
-				// TODO: do we need to parse the request side to get the request model?
-				// it seems like we get an event from the server with the same thing.
-				// also, the model can change... so what do we report??
-				self.log.non_atomic_mutate(|r| {
-					r.response = LLMResponse {
-						cache_creation_1h_input_tokens: None,
-						cache_creation_12h_input_tokens: None,
-						usage_lines: Vec::new(),
-						input_tokens: Some(usage.input_tokens as u64),
-						input_image_tokens: None,
-						input_text_tokens: None,
-						input_audio_tokens: None,
-						output_tokens: Some(usage.output_tokens as u64),
-						output_image_tokens: None,
-						output_text_tokens: None,
-						output_audio_tokens: None,
-						total_tokens: Some(usage.total_tokens as u64),
-						service_tier: None,
-						provider_model: None,
-						served_model: None,
-						response_id: None,
-						finish_reasons: None,
-						completion: None,
-						output_messages: None,
-						first_token: None,
-						last_token_at: None,
-						inter_chunk_latencies: TokenGapSummary::default(),
-						count_tokens: None,
-						pages: None,
-						audio_seconds: None,
-						reasoning_tokens: None,
+		};
+		let Ok(envelope) = serde_json::from_str::<EventTypeEnvelope<'_>>(data) else {
+			return EmitOutcome {
+				turn_info: None,
+				degraded: true,
+			};
+		};
+		let input_format = self.resolve_input_format();
+		match input_format {
+			InputFormat::Responses => {
+				if !matches!(
+					envelope.event_type.as_ref(),
+					"response.completed" | "response.incomplete" | "response.failed"
+				) {
+					return EmitOutcome {
+						turn_info: None,
+						degraded: false,
+					};
+				}
+				let Ok(typed) = serde_json::from_str::<ResponsesWsTerminalEvent>(data) else {
+					return EmitOutcome {
+						turn_info: None,
+						degraded: true,
+					};
+				};
+				let response_id = typed
+					.response
+					.id
+					.as_deref()
+					.filter(|s| !s.is_empty())
+					.map(crate::strng::new);
+				let provider_model = typed
+					.response
+					.model
+					.as_deref()
+					.filter(|s| !s.is_empty())
+					.map(crate::strng::new);
+				let usage_line = typed.response.usage.as_ref().map(|usage| {
+					let cached_tokens = usage
+						.input_tokens_details
+						.as_ref()
+						.and_then(|d| d.cached_tokens);
+					agent_llm::UsageLine {
+						model: provider_model.clone(),
+						input_tokens: usage.input_tokens.unwrap_or(0),
+						output_tokens: usage.output_tokens.unwrap_or(0),
 						cache_creation_input_tokens: None,
-						cached_input_tokens: usage
-							.input_token_details
-							.as_ref()
-							.and_then(|d| d.cached_tokens)
-							.map(|x| x as u64),
+						cache_creation_1h_input_tokens: None,
+						cached_input_tokens: cached_tokens,
 					}
 				});
+				let turn_response = typed.response.usage.as_ref().map(|usage| {
+					let cached_tokens = usage
+						.input_tokens_details
+						.as_ref()
+						.and_then(|d| d.cached_tokens);
+					let reasoning_tokens = usage
+						.output_tokens_details
+						.as_ref()
+						.and_then(|d| d.reasoning_tokens);
+					LLMResponse {
+						response_id: response_id.clone(),
+						provider_model: provider_model.clone(),
+						input_tokens: usage.input_tokens,
+						output_tokens: usage.output_tokens,
+						total_tokens: usage.total_tokens,
+						cached_input_tokens: cached_tokens,
+						reasoning_tokens,
+						usage_lines: usage_line.iter().cloned().collect(),
+						..Default::default()
+					}
+				});
+
+				let mut captured_request = None;
+				self.log.non_atomic_mutate(|r| {
+					captured_request = Some(r.request.clone());
+					if let Some(id) = response_id.clone() {
+						r.response.response_id = Some(id);
+					}
+					if let Some(model) = provider_model.clone() {
+						r.response.provider_model = Some(model);
+					}
+					if let Some(usage) = typed.response.usage.as_ref() {
+						accumulate_tokens(&mut r.response.input_tokens, usage.input_tokens);
+						accumulate_tokens(&mut r.response.output_tokens, usage.output_tokens);
+						accumulate_tokens(&mut r.response.total_tokens, usage.total_tokens);
+						accumulate_tokens(
+							&mut r.response.cached_input_tokens,
+							usage
+								.input_tokens_details
+								.as_ref()
+								.and_then(|d| d.cached_tokens),
+						);
+						accumulate_tokens(
+							&mut r.response.reasoning_tokens,
+							usage
+								.output_tokens_details
+								.as_ref()
+								.and_then(|d| d.reasoning_tokens),
+						);
+					}
+					if let Some(line) = usage_line.clone() {
+						r.response.usage_lines.push(line);
+					}
+				});
+
+				let turn_info = turn_response.map(|resp| {
+					let req = captured_request.unwrap_or_else(|| LLMRequest {
+						input_format,
+						..Default::default()
+					});
+					LLMInfo::new(req, resp)
+				});
+				EmitOutcome {
+					turn_info,
+					degraded: false,
+				}
+			},
+			InputFormat::Realtime => {
+				if envelope.event_type.as_ref() != "response.done" {
+					return EmitOutcome {
+						turn_info: None,
+						degraded: false,
+					};
+				}
+				let Ok(typed) = serde_json::from_str::<ResponseDoneEvent>(data) else {
+					return EmitOutcome {
+						turn_info: None,
+						degraded: true,
+					};
+				};
+				let Some(usage) = typed.response.usage else {
+					return EmitOutcome {
+						turn_info: None,
+						degraded: false,
+					};
+				};
+				let turn_response = LLMResponse {
+					cache_creation_1h_input_tokens: None,
+					cache_creation_12h_input_tokens: None,
+					usage_lines: Vec::new(),
+					input_tokens: Some(usage.input_tokens as u64),
+					input_image_tokens: None,
+					input_text_tokens: None,
+					input_audio_tokens: None,
+					output_tokens: Some(usage.output_tokens as u64),
+					output_image_tokens: None,
+					output_text_tokens: None,
+					output_audio_tokens: None,
+					total_tokens: Some(usage.total_tokens as u64),
+					service_tier: None,
+					provider_model: None,
+					served_model: None,
+					response_id: None,
+					finish_reasons: None,
+					completion: None,
+					output_messages: None,
+					first_token: None,
+					last_token_at: None,
+					inter_chunk_latencies: TokenGapSummary::default(),
+					count_tokens: None,
+					pages: None,
+					audio_seconds: None,
+					reasoning_tokens: None,
+					cache_creation_input_tokens: None,
+					cached_input_tokens: usage
+						.input_token_details
+						.as_ref()
+						.and_then(|d| d.cached_tokens)
+						.map(|x| x as u64),
+				};
+				let mut captured_request = None;
+				self.log.non_atomic_mutate(|r| {
+					captured_request = Some(r.request.clone());
+					r.response = turn_response.clone();
+				});
+				let turn_info = Some(LLMInfo::new(
+					captured_request.unwrap_or_else(|| LLMRequest {
+						input_format,
+						..Default::default()
+					}),
+					turn_response,
+				));
+				EmitOutcome {
+					turn_info,
+					degraded: false,
+				}
+			},
+			_ => EmitOutcome {
+				turn_info: None,
+				degraded: false,
+			},
+		}
+	}
+
+	fn settle_and_check_turn(&self, turn_info: LLMInfo) -> std::io::Result<()> {
+		let Some(session) = self.session_budgets.as_ref() else {
+			return Ok(());
+		};
+		let mut turn_ctx =
+			crate::cel::LLMContext::from_llm_info(turn_info, Some(session.catalog.as_ref()));
+		turn_ctx.credential_mode = Some(session.credential_mode);
+		turn_ctx.seat_id = session.seat_id.as_deref().map(crate::strng::new);
+		turn_ctx.spilled_over = session.spilled_over;
+		for budget in &session.budgets {
+			budget.settle_turn(&turn_ctx);
+		}
+		for budget in &session.budgets {
+			match budget.check_for_mode(session.credential_mode) {
+				Ok(Some(_exceeded)) => {
+					return Err(Error::other("budget exceeded"));
+				},
+				Ok(None) => {},
+				Err(err) => {
+					if session.has_blocking_budget() {
+						return Err(Error::other(err));
+					}
+				},
 			}
 		}
+		Ok(())
 	}
 }
 
@@ -209,18 +387,31 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 			// EOF
 			return Poll::Ready(Ok(()));
 		}
-		let Some(frames) = &mut self.frames else {
-			return Poll::Ready(Ok(()));
-		};
-		frames.push(&buf.filled()[orig..]);
-		let Ok(completed) = frames.drain_frames() else {
-			self.frames = None;
-			return Poll::Ready(Ok(()));
-		};
-		for frame in completed {
+		self.frames.push(&buf.filled()[orig..]);
+		let drained = self.frames.drain_frames_recovering();
+		let mut metering_degraded = drained.degraded;
+		for frame in drained.frames {
 			if let WsCompletedFrame::Text { payload, .. } = frame {
-				self.emit(payload);
+				let outcome = self.emit(payload);
+				if outcome.degraded {
+					metering_degraded = true;
+				}
+				if let Some(turn_info) = outcome.turn_info
+					&& let Err(err) = self.settle_and_check_turn(turn_info)
+				{
+					buf.set_filled(orig);
+					return Poll::Ready(Err(err));
+				}
 			}
+		}
+		if metering_degraded
+			&& self
+				.session_budgets
+				.as_ref()
+				.is_some_and(WebSocketBudgetSession::has_blocking_budget)
+		{
+			buf.set_filled(orig);
+			return Poll::Ready(Err(Error::other("websocket metering degraded")));
 		}
 		Poll::Ready(Ok(()))
 	}
@@ -234,10 +425,34 @@ pub async fn parser<IO>(
 where
 	IO: AsyncRead + AsyncWrite + Unpin + 'static,
 {
+	let input_format = log.load_clone().map(|info| info.request.input_format);
 	Parser {
 		inner: body,
-		frames: Some(WsFrameAccumulator::new(frame_limit)),
+		frames: WsFrameAccumulator::new(frame_limit),
 		log,
+		input_format,
+		session_budgets: None,
+	}
+}
+
+/// Wraps a WebSocket stream with frame-level metering and optional per-turn budget settlement
+/// and enforcement for `input_format`.
+pub async fn parser_for_session<IO>(
+	body: IO,
+	log: AsyncLog<LLMInfo>,
+	frame_limit: usize,
+	input_format: InputFormat,
+	session_budgets: Option<WebSocketBudgetSession>,
+) -> impl AsyncRead + AsyncWrite + Unpin + 'static
+where
+	IO: AsyncRead + AsyncWrite + Unpin + 'static,
+{
+	Parser {
+		inner: body,
+		frames: WsFrameAccumulator::new(frame_limit),
+		log,
+		input_format: Some(input_format),
+		session_budgets,
 	}
 }
 
@@ -316,13 +531,23 @@ struct WsFrameAccumulator {
 	decoder: websocket_sans_io::WebsocketFrameDecoder,
 	frame_limit: usize,
 	pending: BytesMut,
-	frame_raw: BytesMut,
-	frame_payload: BytesMut,
+	current_frame_raw: BytesMut,
+	text_raw: BytesMut,
+	text_payload: BytesMut,
+	in_text_message: bool,
+	skip_current_frame: bool,
+	skip_text_message: bool,
 }
 
 enum WsCompletedFrame {
 	Text { raw: Bytes, payload: Bytes },
 	Other { raw: Bytes },
+}
+
+struct DrainResult {
+	frames: Vec<WsCompletedFrame>,
+	oversized: bool,
+	degraded: bool,
 }
 
 struct FrameTooLarge;
@@ -333,8 +558,12 @@ impl WsFrameAccumulator {
 			decoder: websocket_sans_io::WebsocketFrameDecoder::new(),
 			frame_limit,
 			pending: BytesMut::new(),
-			frame_raw: BytesMut::new(),
-			frame_payload: BytesMut::new(),
+			current_frame_raw: BytesMut::new(),
+			text_raw: BytesMut::new(),
+			text_payload: BytesMut::new(),
+			in_text_message: false,
+			skip_current_frame: false,
+			skip_text_message: false,
 		}
 	}
 
@@ -343,7 +572,17 @@ impl WsFrameAccumulator {
 	}
 
 	fn drain_frames(&mut self) -> Result<Vec<WsCompletedFrame>, FrameTooLarge> {
-		let mut result = Vec::new();
+		let result = self.drain_frames_recovering();
+		if result.oversized {
+			return Err(FrameTooLarge);
+		}
+		Ok(result.frames)
+	}
+
+	fn drain_frames_recovering(&mut self) -> DrainResult {
+		let mut frames = Vec::new();
+		let mut oversized = false;
+		let mut degraded = false;
 		// The decoder unmasks payloads in place; preserve pending for raw forwarding.
 		let mut copy = self.pending.to_vec();
 		let mut remaining = copy.as_mut_slice();
@@ -356,9 +595,14 @@ impl WsFrameAccumulator {
 					// retrying the same bytes and stalling indefinitely.
 					if !self.pending.is_empty() {
 						let raw = self.pending.split().freeze();
-						self.frame_raw.clear();
-						self.frame_payload.clear();
-						result.push(WsCompletedFrame::Other { raw });
+						self.current_frame_raw.clear();
+						self.text_raw.clear();
+						self.text_payload.clear();
+						self.in_text_message = false;
+						self.skip_current_frame = false;
+						self.skip_text_message = false;
+						degraded = true;
+						frames.push(WsCompletedFrame::Other { raw });
 					}
 					break;
 				},
@@ -366,46 +610,127 @@ impl WsFrameAccumulator {
 			if ret.consumed_bytes == 0 && ret.event.is_none() {
 				break;
 			}
-			if let Some(WebsocketFrameEvent::Start { frame_info, .. }) = ret.event
-				&& frame_info.payload_length > self.frame_limit as u64
-			{
-				return Err(FrameTooLarge);
-			}
 
 			let raw_chunk = self.pending.split_to(ret.consumed_bytes).freeze();
-			self.frame_raw.extend_from_slice(&raw_chunk);
+			let payload_slice = &remaining[..ret.consumed_bytes];
 
 			match ret.event {
-				Some(WebsocketFrameEvent::PayloadChunk {
-					original_opcode: Opcode::Text,
+				Some(WebsocketFrameEvent::Start {
+					frame_info,
+					original_opcode,
 				}) => {
-					self
-						.frame_payload
-						.extend_from_slice(&remaining[..ret.consumed_bytes]);
+					let is_control = frame_info.opcode.is_control();
+					let is_text_data = !is_control && original_opcode == Opcode::Text;
+					if frame_info.opcode == Opcode::Text {
+						if self.in_text_message {
+							degraded = true;
+						}
+						self.in_text_message = true;
+						self.text_raw.clear();
+						self.text_payload.clear();
+						self.skip_text_message = false;
+					}
+					if is_text_data {
+						let exceeds_frame_limit = frame_info.payload_length > self.frame_limit as u64;
+						let exceeds_message_limit = (self.text_payload.len() as u64)
+							.saturating_add(frame_info.payload_length)
+							> self.frame_limit as u64;
+						if frame_info.reserved != 0 {
+							degraded = true;
+							self.skip_text_message = true;
+						}
+						if exceeds_frame_limit || exceeds_message_limit {
+							oversized = true;
+							degraded = true;
+							self.skip_text_message = true;
+						}
+						if self.skip_text_message {
+							self.skip_current_frame = true;
+							self.text_payload.clear();
+							self.text_raw.clear();
+							self.current_frame_raw.clear();
+						} else {
+							self.skip_current_frame = false;
+							self.current_frame_raw.extend_from_slice(&raw_chunk);
+						}
+					} else if frame_info.payload_length > self.frame_limit as u64 {
+						oversized = true;
+						degraded = true;
+						self.skip_current_frame = true;
+						self.current_frame_raw.clear();
+					} else {
+						self.skip_current_frame = false;
+						self.current_frame_raw.extend_from_slice(&raw_chunk);
+					}
+				},
+				Some(WebsocketFrameEvent::PayloadChunk { original_opcode }) => {
+					if !self.skip_current_frame {
+						self.current_frame_raw.extend_from_slice(&raw_chunk);
+						if original_opcode == Opcode::Text && !self.skip_text_message {
+							if (self.text_payload.len() as u64).saturating_add(payload_slice.len() as u64)
+								> self.frame_limit as u64
+							{
+								oversized = true;
+								degraded = true;
+								self.skip_text_message = true;
+								self.skip_current_frame = true;
+								self.text_payload.clear();
+								self.text_raw.clear();
+								self.current_frame_raw.clear();
+							} else {
+								self.text_payload.extend_from_slice(payload_slice);
+							}
+						}
+					}
 				},
 				Some(WebsocketFrameEvent::End {
-					original_opcode: Opcode::Text,
-					frame_info: FrameInfo { fin: true, .. },
+					frame_info,
+					original_opcode,
 				}) => {
-					self
-						.frame_payload
-						.extend_from_slice(&remaining[..ret.consumed_bytes]);
-					let raw = self.frame_raw.split().freeze();
-					let payload = self.frame_payload.split().freeze();
-					result.push(WsCompletedFrame::Text { raw, payload });
+					if self.skip_current_frame {
+						self.skip_current_frame = false;
+						self.current_frame_raw.clear();
+						if !frame_info.opcode.is_control() && original_opcode == Opcode::Text && frame_info.fin
+						{
+							self.in_text_message = false;
+							self.skip_text_message = false;
+							self.text_payload.clear();
+							self.text_raw.clear();
+						}
+					} else if frame_info.opcode.is_control() {
+						self.current_frame_raw.extend_from_slice(&raw_chunk);
+						let raw = self.current_frame_raw.split().freeze();
+						frames.push(WsCompletedFrame::Other { raw });
+					} else if original_opcode == Opcode::Text {
+						self.current_frame_raw.extend_from_slice(&raw_chunk);
+						self
+							.text_raw
+							.extend_from_slice(&self.current_frame_raw.split());
+						if frame_info.fin {
+							self.in_text_message = false;
+							let raw = self.text_raw.split().freeze();
+							let payload = self.text_payload.split().freeze();
+							frames.push(WsCompletedFrame::Text { raw, payload });
+						}
+					} else {
+						self.current_frame_raw.extend_from_slice(&raw_chunk);
+						let raw = self.current_frame_raw.split().freeze();
+						frames.push(WsCompletedFrame::Other { raw });
+					}
 				},
-				Some(WebsocketFrameEvent::End { .. }) => {
-					let raw = self.frame_raw.split().freeze();
-					self.frame_payload.clear();
-					result.push(WsCompletedFrame::Other { raw });
+				None => {
+					if !self.skip_current_frame {
+						self.current_frame_raw.extend_from_slice(&raw_chunk);
+					}
 				},
-				Some(WebsocketFrameEvent::PayloadChunk { .. })
-				| Some(WebsocketFrameEvent::Start { .. })
-				| None => {},
 			}
 			remaining = &mut remaining[ret.consumed_bytes..];
 		}
-		Ok(result)
+		DrainResult {
+			frames,
+			oversized,
+			degraded,
+		}
 	}
 }
 
@@ -797,5 +1122,444 @@ mod tests {
 		assert_eq!(info.response.output_tokens, Some(100));
 		assert_eq!(info.response.reasoning_tokens, Some(25));
 		assert_eq!(info.response.total_tokens, Some(450));
+		assert_eq!(info.response.usage_lines.len(), 2);
+		assert_eq!(
+			info.response.usage_lines[0].model.as_deref(),
+			Some("gpt-5-codex")
+		);
+		assert_eq!(info.response.usage_lines[0].input_tokens, 100);
+		assert_eq!(info.response.usage_lines[0].output_tokens, 40);
+		assert_eq!(info.response.usage_lines[0].cached_input_tokens, Some(20));
+		assert_eq!(info.response.usage_lines[1].input_tokens, 250);
+		assert_eq!(info.response.usage_lines[1].output_tokens, 60);
+		assert_eq!(info.response.usage_lines[1].cached_input_tokens, Some(50));
+	}
+
+	fn encode_ws_frame(opcode: Opcode, fin: bool, payload: &[u8]) -> Bytes {
+		let mut encoder = WebsocketFrameEncoder::new();
+		let frame_info = FrameInfo {
+			opcode,
+			payload_length: payload.len() as u64,
+			mask: None,
+			fin,
+			reserved: 0,
+		};
+		let header = encoder.start_frame(&frame_info);
+		let mut out = BytesMut::with_capacity(header.len() + payload.len());
+		out.extend_from_slice(&header);
+		out.extend_from_slice(payload);
+		out.freeze()
+	}
+
+	#[tokio::test]
+	async fn realtime_response_done_with_responses_marker_in_transcript_still_meters() {
+		let (mut server_io, client_io) = tokio::io::duplex(8192);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Realtime,
+				request_model: crate::strng::literal!("gpt-realtime"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let done = serde_json::json!({
+			"type": "response.done",
+			"response": {
+				"id": "resp_rt_1",
+				"output": [{
+					"type": "message",
+					"content": [{
+						"type": "text",
+						"text": "the literal text response.completed and response.incomplete and response.failed appears here"
+					}]
+				}],
+				"usage": {
+					"input_tokens": 12,
+					"output_tokens": 18,
+					"total_tokens": 30,
+					"input_token_details": { "cached_tokens": 4 }
+				}
+			}
+		});
+
+		server_io
+			.write_all(&encode_ws_text_frame(done.to_string().as_bytes()))
+			.await
+			.unwrap();
+		drop(server_io);
+
+		let mut wrapped = parser(client_io, log.clone(), 64 * 1024).await;
+		let mut drained = Vec::new();
+		wrapped.read_to_end(&mut drained).await.unwrap();
+
+		let info = log.take().expect("LLMInfo recorded");
+		assert_eq!(info.response.input_tokens, Some(12));
+		assert_eq!(info.response.output_tokens, Some(18));
+		assert_eq!(info.response.total_tokens, Some(30));
+		assert_eq!(info.response.cached_input_tokens, Some(4));
+	}
+
+	#[tokio::test]
+	async fn responses_ws_reassembles_fragmented_frames_with_interleaved_control() {
+		let event = serde_json::json!({
+			"type": "response.completed",
+			"response": {
+				"id": "resp_frag",
+				"model": "gpt-5",
+				"usage": {
+					"input_tokens": 60,
+					"output_tokens": 25,
+					"total_tokens": 85
+				}
+			}
+		})
+		.to_string();
+		let bytes = event.as_bytes();
+
+		// 2-frame fragmentation
+		{
+			let (mut server_io, client_io) = tokio::io::duplex(8192);
+			let log = AsyncLog::default();
+			log.store(Some(LLMInfo::new(
+				LLMRequest {
+					input_format: InputFormat::Responses,
+					provider: crate::strng::literal!("openai"),
+					..Default::default()
+				},
+				LLMResponse::default(),
+			)));
+			let mid = bytes.len() / 2;
+			server_io
+				.write_all(&encode_ws_frame(Opcode::Text, false, &bytes[..mid]))
+				.await
+				.unwrap();
+			server_io
+				.write_all(&encode_ws_frame(Opcode::Continuation, true, &bytes[mid..]))
+				.await
+				.unwrap();
+			drop(server_io);
+
+			let mut wrapped = parser_for_session(
+				client_io,
+				log.clone(),
+				64 * 1024,
+				InputFormat::Responses,
+				None,
+			)
+			.await;
+			let mut drained = Vec::new();
+			wrapped.read_to_end(&mut drained).await.unwrap();
+			let info = log.take().expect("LLMInfo recorded");
+			assert_eq!(info.response.response_id.as_deref(), Some("resp_frag"));
+			assert_eq!(info.response.total_tokens, Some(85));
+		}
+
+		// 3-frame fragmentation with an RFC 6455 Ping control frame interleaved
+		{
+			let (mut server_io, client_io) = tokio::io::duplex(8192);
+			let log = AsyncLog::default();
+			log.store(Some(LLMInfo::new(
+				LLMRequest {
+					input_format: InputFormat::Responses,
+					provider: crate::strng::literal!("openai"),
+					..Default::default()
+				},
+				LLMResponse::default(),
+			)));
+			let third = bytes.len() / 3;
+			let two_thirds = third * 2;
+			server_io
+				.write_all(&encode_ws_frame(Opcode::Text, false, &bytes[..third]))
+				.await
+				.unwrap();
+			server_io
+				.write_all(&encode_ws_frame(Opcode::Ping, true, b"keepalive"))
+				.await
+				.unwrap();
+			server_io
+				.write_all(&encode_ws_frame(
+					Opcode::Continuation,
+					false,
+					&bytes[third..two_thirds],
+				))
+				.await
+				.unwrap();
+			server_io
+				.write_all(&encode_ws_frame(
+					Opcode::Continuation,
+					true,
+					&bytes[two_thirds..],
+				))
+				.await
+				.unwrap();
+			drop(server_io);
+
+			let mut wrapped = parser_for_session(
+				client_io,
+				log.clone(),
+				64 * 1024,
+				InputFormat::Responses,
+				None,
+			)
+			.await;
+			let mut drained = Vec::new();
+			wrapped.read_to_end(&mut drained).await.unwrap();
+			let info = log.take().expect("LLMInfo recorded");
+			assert_eq!(info.response.response_id.as_deref(), Some("resp_frag"));
+			assert_eq!(info.response.total_tokens, Some(85));
+		}
+	}
+
+	#[tokio::test]
+	async fn non_budgeted_oversized_frame_is_skipped_and_subsequent_frame_metered() {
+		let (mut server_io, client_io) = tokio::io::duplex(8192);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let oversized_delta = serde_json::json!({
+			"type": "response.output_text.delta",
+			"delta": "x".repeat(512),
+		})
+		.to_string();
+		let terminal = serde_json::json!({
+			"type": "response.completed",
+			"response": {
+				"id": "resp_after_big",
+				"model": "gpt-5",
+				"usage": {
+					"input_tokens": 30,
+					"output_tokens": 12,
+					"total_tokens": 42
+				}
+			}
+		})
+		.to_string();
+
+		// frame_limit = 256: first frame exceeds limit, second frame fits and must still be metered.
+		server_io
+			.write_all(&encode_ws_text_frame(oversized_delta.as_bytes()))
+			.await
+			.unwrap();
+		server_io
+			.write_all(&encode_ws_text_frame(terminal.as_bytes()))
+			.await
+			.unwrap();
+		drop(server_io);
+
+		let mut wrapped =
+			parser_for_session(client_io, log.clone(), 256, InputFormat::Responses, None).await;
+		let mut drained = Vec::new();
+		wrapped.read_to_end(&mut drained).await.unwrap();
+
+		let info = log.take().expect("LLMInfo recorded");
+		assert_eq!(info.response.response_id.as_deref(), Some("resp_after_big"));
+		assert_eq!(info.response.total_tokens, Some(42));
+	}
+
+	async fn make_budget_session(
+		billing_mode: &str,
+		unit: &str,
+		limit: u64,
+		catalog: Arc<crate::llm::catalog::ModelCatalog>,
+		credential_mode: crate::llm::CredentialBillingMode,
+	) -> (
+		Arc<crate::http::budget::BudgetPolicy>,
+		WebSocketBudgetSession,
+	) {
+		let pool = sqlx::sqlite::SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.unwrap();
+		let keys: crate::http::apikey::LocalAPIKeys = serde_json::from_value(serde_json::json!({
+			"keys": [{
+				"key": "sk-ws-budget",
+				"metadata": {"name": "ws-tenant"},
+				"budgets": [{
+					"name": "ws-limit",
+					"billingMode": billing_mode,
+					"limit": {"unit": unit, "amount": limit},
+					"window": {"rolling": "1h"},
+					"onBudgetExceeded": "Block"
+				}]
+			}]
+		}))
+		.unwrap();
+		let authentication = keys.compile().unwrap();
+		let policy = Arc::new(crate::http::budget::BudgetPolicy::default());
+		policy
+			.initialize(crate::database::DatabasePool::Sqlite(pool))
+			.await
+			.unwrap();
+		policy.register(&authentication, false).unwrap();
+		let matched = authentication
+			.users
+			.values()
+			.find_map(|p| p.budgets.clone())
+			.expect("matched budgets");
+		let session = WebSocketBudgetSession {
+			budgets: vec![policy.settlement(matched)],
+			catalog,
+			credential_mode,
+			seat_id: None,
+			spilled_over: false,
+		};
+		(policy, session)
+	}
+
+	#[tokio::test]
+	async fn budgeted_responses_ws_tracks_multimodel_lines_and_terminates_on_exhaustion() {
+		let (mut server_io, client_io) = tokio::io::duplex(8192);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-5"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::from_json(
+			r#"{"providers":{"openai":{"models":{
+				"gpt-5":{"rates":{"input":"10","output":"20"}},
+				"gpt-5-mini":{"rates":{"input":"1","output":"2"}}
+			}}}}"#,
+		));
+		// Token budget of 150 tokens: turn 1 uses 80 (allowed), turn 2 uses 90 (total 170 -> blocked).
+		let (policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			150,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let turn1 = serde_json::json!({
+			"type": "response.completed",
+			"response": {
+				"id": "resp_m1",
+				"model": "gpt-5",
+				"usage": {
+					"input_tokens": 50,
+					"output_tokens": 30,
+					"total_tokens": 80
+				}
+			}
+		});
+		let turn2 = serde_json::json!({
+			"type": "response.completed",
+			"response": {
+				"id": "resp_m2",
+				"model": "gpt-5-mini",
+				"usage": {
+					"input_tokens": 60,
+					"output_tokens": 30,
+					"total_tokens": 90
+				}
+			}
+		});
+
+		server_io
+			.write_all(&encode_ws_text_frame(turn1.to_string().as_bytes()))
+			.await
+			.unwrap();
+
+		let mut wrapped = parser_for_session(
+			client_io,
+			log.clone(),
+			64 * 1024,
+			InputFormat::Responses,
+			Some(session),
+		)
+		.await;
+		let mut buf = vec![0u8; 4096];
+		let n1 = wrapped.read(&mut buf).await.expect("turn 1 passes");
+		assert!(n1 > 0);
+
+		server_io
+			.write_all(&encode_ws_text_frame(turn2.to_string().as_bytes()))
+			.await
+			.unwrap();
+		drop(server_io);
+
+		let err = wrapped
+			.read(&mut buf)
+			.await
+			.expect_err("mid-session budget exhaustion must close the socket with error");
+		assert!(err.to_string().contains("budget exceeded"), "{err}");
+
+		let info = log.take().expect("LLMInfo recorded");
+		assert_eq!(info.response.usage_lines.len(), 2);
+		assert_eq!(info.response.usage_lines[0].model.as_deref(), Some("gpt-5"));
+		assert_eq!(
+			info.response.usage_lines[1].model.as_deref(),
+			Some("gpt-5-mini")
+		);
+		let status = policy.status(Some("ws-tenant")).unwrap();
+		assert_eq!(status.budgets[0].usage.used, "170");
+		assert!(status.budgets[0].usage.exceeded);
+	}
+
+	#[tokio::test]
+	async fn budgeted_responses_ws_fails_closed_on_oversized_frame() {
+		let (mut server_io, client_io) = tokio::io::duplex(8192);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			1000,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let oversized = serde_json::json!({
+			"type": "response.output_text.delta",
+			"delta": "z".repeat(512),
+		})
+		.to_string();
+		server_io
+			.write_all(&encode_ws_text_frame(oversized.as_bytes()))
+			.await
+			.unwrap();
+		drop(server_io);
+
+		let mut wrapped =
+			parser_for_session(client_io, log, 128, InputFormat::Responses, Some(session)).await;
+		let mut drained = Vec::new();
+		let err = wrapped
+			.read_to_end(&mut drained)
+			.await
+			.expect_err("budgeted session must fail closed when metering is degraded");
+		assert!(
+			err.to_string().contains("websocket metering degraded"),
+			"{err}"
+		);
 	}
 }
