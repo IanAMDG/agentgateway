@@ -48,6 +48,8 @@ pub(crate) fn mark_sensitive_headers(req: &mut Request, configured: &[HeaderName
 	for (name, value) in req.headers_mut() {
 		if name == header::AUTHORIZATION
 			|| name == header::PROXY_AUTHORIZATION
+			|| name == auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR
+			|| name == auth::DEFAULT_GATEWAY_KEY_HEADER_STR
 			|| configured.contains(name)
 		{
 			value.set_sensitive(true)
@@ -1191,5 +1193,29 @@ mod tests {
 
 			assert!(!is_grpc_request(&req), "{content_type}");
 		}
+	}
+
+	#[test]
+	fn mark_sensitive_headers_redacts_subscription_and_gateway_key_by_default() {
+		let mut req = ::http::Request::builder()
+			.uri("http://example.com")
+			.header(header::AUTHORIZATION, "Bearer auth-secret")
+			.header(header::PROXY_AUTHORIZATION, "Basic proxy-secret")
+			.header(
+				auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+				"Bearer oauth-secret",
+			)
+			.header(auth::DEFAULT_GATEWAY_KEY_HEADER_STR, "gw-secret")
+			.header("x-other", "public-value")
+			.body(Body::empty())
+			.unwrap();
+
+		mark_sensitive_headers(&mut req, &[]);
+
+		assert!(req.headers()[header::AUTHORIZATION].is_sensitive());
+		assert!(req.headers()[header::PROXY_AUTHORIZATION].is_sensitive());
+		assert!(req.headers()[auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR].is_sensitive());
+		assert!(req.headers()[auth::DEFAULT_GATEWAY_KEY_HEADER_STR].is_sensitive());
+		assert!(!req.headers()["x-other"].is_sensitive());
 	}
 }

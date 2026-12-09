@@ -1737,6 +1737,8 @@ impl LocalAIBackend {
 		let mut ep_groups = vec![];
 		for g in providers {
 			let mut group = vec![];
+			let mut has_subscription = false;
+			let mut has_non_subscription = false;
 			for p in g {
 				if let AIProvider::Bedrock(bedrock) = &p.provider
 					&& (bedrock.guardrail_identifier.is_some() || bedrock.guardrail_version.is_some())
@@ -1755,6 +1757,21 @@ impl LocalAIBackend {
 					Some(p) => p.translate(resources).await?,
 					None => Vec::new(),
 				};
+				let is_subscription = policies.iter().any(|pol| {
+					matches!(
+						pol,
+						crate::types::agent::BackendTrafficPolicy::BackendAuth(auth)
+							if matches!(
+								auth.kind,
+								Some(crate::http::auth::BackendAuthKind::SubscriptionPassthrough(_))
+							)
+					)
+				});
+				if is_subscription {
+					has_subscription = true;
+				} else {
+					has_non_subscription = true;
+				}
 				group.push((
 					p.name.clone(),
 					NamedAIProvider {
@@ -1768,6 +1785,11 @@ impl LocalAIBackend {
 						inline_policies: policies,
 					},
 				));
+			}
+			if has_subscription && has_non_subscription {
+				bail!(
+					"AI backend priority group cannot mix subscriptionPassthrough providers with non-subscriptionPassthrough providers"
+				);
 			}
 			ep_groups.push(group);
 		}
@@ -2634,6 +2656,7 @@ impl LocalBackendAuth {
 				Some(BackendAuthKind::CrossAppAccess(auth))
 			},
 			Some(LocalBackendAuthKind::SubscriptionPassthrough(auth)) => {
+				auth.validate()?;
 				Some(BackendAuthKind::SubscriptionPassthrough(auth))
 			},
 			None => None,

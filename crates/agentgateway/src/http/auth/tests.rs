@@ -2012,3 +2012,409 @@ async fn subscription_passthrough_required_prefix_strips_gateway_headers_and_tag
 		})
 	);
 }
+
+#[tokio::test]
+async fn subscription_passthrough_reads_trusted_custom_headers_and_prefers_ext_authz_source() {
+	use crate::http::ext_authz::ExtAuthzInjectedHeaders;
+
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let info = test_backend_info(t.inputs());
+	let custom_source = http::HeaderName::from_static("x-custom-upstream-auth");
+	let custom_mode = http::HeaderName::from_static("x-custom-mode");
+	let custom_seat = http::HeaderName::from_static("x-custom-seat");
+
+	let auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+		SubscriptionPassthroughAuth {
+			source_header: custom_source.clone(),
+			pool_mode_header: Some(custom_mode.clone()),
+			seat_id_header: Some(custom_seat.clone()),
+			..Default::default()
+		},
+	)));
+
+	// Even when mutable pool/seat headers were stripped prior to backend auth and the mutable
+	// source header carries a spoofed client value, ExtAuthzInjectedHeaders is authoritative.
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		custom_source.clone(),
+		http::HeaderValue::from_static("Bearer client-spoofed-token"),
+	);
+	ExtAuthzInjectedHeaders::insert_for_test(
+		&mut req,
+		custom_mode.clone(),
+		http::HeaderValue::from_static("seat_pool"),
+	);
+	ExtAuthzInjectedHeaders::insert_for_test(
+		&mut req,
+		custom_seat.clone(),
+		http::HeaderValue::from_static("seat-42"),
+	);
+	ExtAuthzInjectedHeaders::insert_for_test(
+		&mut req,
+		custom_source.clone(),
+		http::HeaderValue::from_static("Bearer allocator-leased-token"),
+	);
+
+	apply_backend_auth(&info, &auth, &mut req)
+		.await
+		.expect("trusted allocator headers should apply");
+
+	assert_eq!(
+		req
+			.headers()
+			.get(http::header::AUTHORIZATION)
+			.and_then(|v| v.to_str().ok()),
+		Some("Bearer allocator-leased-token")
+	);
+	assert!(req.headers().get(&custom_source).is_none());
+	assert!(req.headers().get(&custom_mode).is_none());
+	assert!(req.headers().get(&custom_seat).is_none());
+	assert_eq!(
+		req.extensions().get::<AppliedCredentialMode>(),
+		Some(&AppliedCredentialMode {
+			mode: CredentialBillingMode::SeatPool,
+			seat_id: Some(agent_core::strng::literal!("seat-42")),
+		})
+	);
+}
+
+#[test]
+fn subscription_passthrough_pool_exhausted_detection() {
+	use crate::http::ext_authz::ExtAuthzInjectedHeaders;
+
+	let custom_mode = http::HeaderName::from_static("x-acme-pool-mode");
+	let cfg = SubscriptionPassthroughAuth {
+		pool_mode_header: Some(custom_mode.clone()),
+		..Default::default()
+	};
+
+	let mut spoof_req = crate::http::Request::new(crate::http::Body::empty());
+	spoof_req.headers_mut().insert(
+		custom_mode.clone(),
+		http::HeaderValue::from_static("pool_exhausted"),
+	);
+	assert!(!is_pool_exhausted(&spoof_req, &cfg));
+
+	let mut seat_req = crate::http::Request::new(crate::http::Body::empty());
+	ExtAuthzInjectedHeaders::insert_for_test(
+		&mut seat_req,
+		custom_mode.clone(),
+		http::HeaderValue::from_static("seat_pool"),
+	);
+	assert!(!is_pool_exhausted(&seat_req, &cfg));
+
+	let mut exhausted_req = crate::http::Request::new(crate::http::Body::empty());
+	ExtAuthzInjectedHeaders::insert_for_test(
+		&mut exhausted_req,
+		custom_mode,
+		http::HeaderValue::from_static("  POOL_EXHAUSTED "),
+	);
+	assert!(is_pool_exhausted(&exhausted_req, &cfg));
+}
+
+#[tokio::test]
+async fn subscription_passthrough_optional_credential_clears_target_and_skips_seat_mode() {
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let info = test_backend_info(t.inputs());
+	let auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+		SubscriptionPassthroughAuth {
+			require_credential: false,
+			..Default::default()
+		},
+	)));
+
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		http::header::AUTHORIZATION,
+		http::HeaderValue::from_static("Bearer unvalidated-client-jwt"),
+	);
+	req.headers_mut().insert(
+		http::HeaderName::from_static("x-gateway-key"),
+		http::HeaderValue::from_static("gw-secret"),
+	);
+
+	apply_backend_auth(&info, &auth, &mut req)
+		.await
+		.expect("optional credential without source header succeeds");
+
+	assert!(req.headers().get(http::header::AUTHORIZATION).is_none());
+	assert!(req.headers().get("x-gateway-key").is_none());
+	assert!(req.extensions().get::<AppliedCredentialMode>().is_none());
+
+	let query_auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+		SubscriptionPassthroughAuth {
+			require_credential: false,
+			target_location: Some(AuthorizationLocation::QueryParameter {
+				name: agent_core::strng::literal!("api_key"),
+			}),
+			..Default::default()
+		},
+	)));
+	let mut query_req = ::http::Request::builder()
+		.uri("https://example.com/v1/responses?api_key=unvalidated&keep=1")
+		.body(crate::http::Body::empty())
+		.unwrap();
+	apply_backend_auth(&info, &query_auth, &mut query_req)
+		.await
+		.expect("optional credential clears query target");
+	assert_eq!(
+		query_req.uri().to_string(),
+		"https://example.com/v1/responses?keep=1"
+	);
+	assert!(
+		query_req
+			.extensions()
+			.get::<AppliedCredentialMode>()
+			.is_none()
+	);
+}
+
+#[tokio::test]
+async fn subscription_passthrough_preserves_multivalued_passthrough_headers() {
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let info = test_backend_info(t.inputs());
+	let auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+		SubscriptionPassthroughAuth {
+			passthrough_headers: vec![http::HeaderName::from_static("anthropic-beta")],
+			..Default::default()
+		},
+	)));
+
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		http::HeaderName::from_static("x-upstream-authorization"),
+		http::HeaderValue::from_static("Bearer sk-ant-oat01-valid"),
+	);
+	req.headers_mut().append(
+		http::HeaderName::from_static("anthropic-beta"),
+		http::HeaderValue::from_static("oauth-2025-04-20"),
+	);
+	req.headers_mut().append(
+		http::HeaderName::from_static("anthropic-beta"),
+		http::HeaderValue::from_static("prompt-caching-2024-07-31"),
+	);
+
+	apply_backend_auth(&info, &auth, &mut req)
+		.await
+		.expect("apply subscription passthrough");
+
+	let beta_values: Vec<_> = req
+		.headers()
+		.get_all("anthropic-beta")
+		.iter()
+		.map(|v| v.to_str().unwrap())
+		.collect();
+	assert_eq!(
+		beta_values,
+		vec!["oauth-2025-04-20", "prompt-caching-2024-07-31"]
+	);
+}
+
+#[tokio::test]
+async fn subscription_passthrough_bearer_parsing_and_non_utf8_rejected() {
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let info = test_backend_info(t.inputs());
+	let auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::default()));
+
+	let mut non_utf8_req = crate::http::Request::new(crate::http::Body::empty());
+	non_utf8_req.headers_mut().insert(
+		http::HeaderName::from_static("x-upstream-authorization"),
+		http::HeaderValue::from_bytes(b"\xff\xfe").expect("valid non-utf8 header bytes"),
+	);
+	let err = apply_backend_auth(&info, &auth, &mut non_utf8_req)
+		.await
+		.expect_err("non-utf8 header must fail");
+	assert!(err.to_string().contains("UTF-8"), "got: {err}");
+	assert!(!err.to_string().contains("missing"), "got: {err}");
+
+	for malformed in [
+		"",
+		"   ",
+		"Bearer",
+		"bearer",
+		"Bearer   ",
+		"Bearer\tsecret-token",
+		"Bearer token extra",
+		"raw token with spaces",
+	] {
+		let mut bad_req = crate::http::Request::new(crate::http::Body::empty());
+		bad_req.headers_mut().insert(
+			http::HeaderName::from_static("x-upstream-authorization"),
+			http::HeaderValue::from_str(malformed).unwrap(),
+		);
+		let err = apply_backend_auth(&info, &auth, &mut bad_req)
+			.await
+			.expect_err(&format!(
+				"malformed credential `{malformed}` must be rejected"
+			));
+		assert_eq!(
+			err.into_response_with_grpc(false).status(),
+			http::StatusCode::UNAUTHORIZED
+		);
+	}
+
+	let mut valid_req = crate::http::Request::new(crate::http::Body::empty());
+	valid_req.headers_mut().insert(
+		http::HeaderName::from_static("x-upstream-authorization"),
+		http::HeaderValue::from_static("bEaReR  valid-token  "),
+	);
+	apply_backend_auth(&info, &auth, &mut valid_req)
+		.await
+		.expect("case-insensitive bearer with trimmed token succeeds");
+	assert_eq!(
+		valid_req
+			.headers()
+			.get(http::header::AUTHORIZATION)
+			.and_then(|v| v.to_str().ok()),
+		Some("Bearer valid-token")
+	);
+}
+
+#[tokio::test]
+async fn subscription_passthrough_validation_and_mixed_group_rejection() {
+	use crate::types::local::LocalAIBackend;
+
+	let valid = SubscriptionPassthroughAuth {
+		required_prefix: Some("sk-ant-oat".to_string()),
+		passthrough_headers: vec![http::HeaderName::from_static("chatgpt-account-id")],
+		..Default::default()
+	};
+	valid.validate().expect("valid config accepted");
+
+	let empty_prefix = SubscriptionPassthroughAuth {
+		required_prefix: Some("   ".to_string()),
+		..Default::default()
+	};
+	assert!(empty_prefix.validate().is_err());
+
+	let optional_with_prefix = SubscriptionPassthroughAuth {
+		require_credential: false,
+		required_prefix: Some("sk-ant-oat".to_string()),
+		..Default::default()
+	};
+	assert!(optional_with_prefix.validate().is_err());
+
+	let source_eq_pool = SubscriptionPassthroughAuth {
+		pool_mode_header: Some(http::HeaderName::from_static(
+			DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+		)),
+		..Default::default()
+	};
+	assert!(source_eq_pool.validate().is_err());
+
+	let duplicate_pool_and_seat = SubscriptionPassthroughAuth {
+		pool_mode_header: Some(http::HeaderName::from_static("x-shared-internal")),
+		seat_id_header: Some(http::HeaderName::from_static("x-shared-internal")),
+		..Default::default()
+	};
+	assert!(duplicate_pool_and_seat.validate().is_err());
+
+	let source_in_strip = SubscriptionPassthroughAuth {
+		strip_gateway_headers: vec![http::HeaderName::from_static(
+			DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+		)],
+		..Default::default()
+	};
+	assert!(source_in_strip.validate().is_err());
+
+	for overlap in [
+		"authorization",
+		DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+		DEFAULT_GATEWAY_KEY_HEADER_STR,
+		DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+		DEFAULT_SEAT_ID_HEADER_STR,
+	] {
+		let bad = SubscriptionPassthroughAuth {
+			passthrough_headers: vec![http::HeaderName::from_static(overlap)],
+			..Default::default()
+		};
+		assert!(
+			bad.validate().is_err(),
+			"overlapping passthrough header `{overlap}` must fail validation"
+		);
+	}
+
+	let resources = crate::resource_manager::ResourceFetcher::files_only();
+	let mixed_group: LocalAIBackend = serde_json::from_value(serde_json::json!({
+		"groups": [{
+			"providers": [
+				{
+					"name": "codex-seat",
+					"provider": { "codex": {} },
+					"policies": {
+						"backendAuth": {
+							"subscriptionPassthrough": {}
+						}
+					}
+				},
+				{
+					"name": "openai-vault",
+					"provider": { "openAI": {} },
+					"policies": {
+						"backendAuth": {
+							"key": "sk-vault"
+						}
+					}
+				}
+			]
+		}]
+	}))
+	.expect("deserialize mixed group");
+	let err = mixed_group
+		.translate(&resources)
+		.await
+		.expect_err("mixed priority group must be rejected");
+	assert!(
+		err.to_string().contains("subscriptionPassthrough"),
+		"got: {err}"
+	);
+
+	let separate_groups: LocalAIBackend = serde_json::from_value(serde_json::json!({
+		"groups": [
+			{
+				"providers": [{
+					"name": "codex-seat",
+					"provider": { "codex": {} },
+					"policies": {
+						"backendAuth": {
+							"subscriptionPassthrough": {}
+						}
+					}
+				}]
+			},
+			{
+				"providers": [{
+					"name": "openai-vault",
+					"provider": { "openAI": {} },
+					"policies": {
+						"backendAuth": {
+							"key": "sk-vault"
+						}
+					}
+				}]
+			}
+		]
+	}))
+	.expect("deserialize separate groups");
+	let invalid_backend_auth: LocalAIBackend = serde_json::from_value(serde_json::json!({
+		"name": "codex-seat",
+		"provider": { "codex": {} },
+		"policies": {
+			"backendAuth": {
+				"subscriptionPassthrough": {
+					"requiredPrefix": ""
+				}
+			}
+		}
+	}))
+	.expect("deserialize invalid subscriptionPassthrough");
+	assert!(
+		invalid_backend_auth.translate(&resources).await.is_err(),
+		"LocalBackendAuth::try_into must run SubscriptionPassthroughAuth::validate"
+	);
+
+	separate_groups
+		.translate(&resources)
+		.await
+		.expect("separate priority groups must translate cleanly");
+}
