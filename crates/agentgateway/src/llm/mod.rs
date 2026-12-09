@@ -100,15 +100,109 @@ impl AIBackend {
 		excluded: &[Strng],
 		availability: impl Fn(&NamedAIProvider) -> Option<f64>,
 	) -> Option<(Arc<NamedAIProvider>, ActiveHandle)> {
-		let (provider, info, ()) = self.providers.select(affinity_key, |e, last_resort| {
-			if excluded.iter().any(|name| name == &e.endpoint.name) {
-				return None;
-			}
-			let availability = availability(&e.endpoint).or(last_resort.then_some(1.0))?;
-			Some((e.info.score() * availability, ()))
-		})?;
+		let pick = |allow_last_resort: bool, skip: &[Strng]| {
+			self.providers.select(affinity_key, |e, last_resort| {
+				if last_resort && !allow_last_resort {
+					return None;
+				}
+				if skip.iter().any(|name| name == &e.endpoint.name) {
+					return None;
+				}
+				let availability = availability(&e.endpoint).or(last_resort.then_some(1.0))?;
+				Some((e.info.score() * availability, ()))
+			})
+		};
+		let (provider, info, ()) = if excluded.is_empty() {
+			pick(true, excluded)?
+		} else {
+			pick(false, excluded).or_else(|| {
+				// Do not fall back to an evicted last-resort provider while a healthy
+				// (even if already-tried) provider is still available.
+				if pick(false, &[]).is_some() {
+					return None;
+				}
+				pick(true, excluded)
+			})?
+		};
 		let handle = self.providers.start_request(provider.name.clone(), &info);
 		Some((provider, handle))
+	}
+
+	/// Returns true if any provider in this backend uses `SubscriptionPassthrough` auth,
+	/// checking both inline provider policies and sub-backend policies in `binds`.
+	pub fn has_subscription_passthrough(
+		&self,
+		binds: &crate::store::BindStore,
+		backend_name: &crate::types::agent::ResourceName,
+	) -> bool {
+		self.providers.any(|provider| {
+			Self::provider_subscription_passthrough(provider, binds, backend_name).is_some()
+		})
+	}
+
+	/// Collects all header names associated with `SubscriptionPassthrough` across every
+	/// provider in this backend (including configured `source_header`, `strip_gateway_headers`,
+	/// `passthrough_headers`, `pool_mode_header`, and `seat_id_header`, plus defaults).
+	pub fn subscription_strip_headers(
+		&self,
+		binds: &crate::store::BindStore,
+		backend_name: &crate::types::agent::ResourceName,
+	) -> Vec<HeaderName> {
+		let mut headers = Vec::new();
+		let mut push_unique = |name: HeaderName| {
+			if !headers.contains(&name) {
+				headers.push(name);
+			}
+		};
+		for default in [
+			crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+			crate::http::auth::DEFAULT_GATEWAY_KEY_HEADER_STR,
+			codex::ACCOUNT_ID_HEADER_STR,
+			crate::http::auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			crate::http::auth::DEFAULT_SEAT_ID_HEADER_STR,
+		] {
+			push_unique(HeaderName::from_static(default));
+		}
+		self.providers.any(|provider| {
+			if let Some(cfg) = Self::provider_subscription_passthrough(provider, binds, backend_name) {
+				push_unique(cfg.source_header);
+				for h in cfg.strip_gateway_headers {
+					push_unique(h);
+				}
+				for h in cfg.passthrough_headers {
+					push_unique(h);
+				}
+				if let Some(h) = cfg.pool_mode_header {
+					push_unique(h);
+				}
+				if let Some(h) = cfg.seat_id_header {
+					push_unique(h);
+				}
+			}
+			false
+		});
+		headers
+	}
+
+	fn provider_subscription_passthrough(
+		provider: &NamedAIProvider,
+		binds: &crate::store::BindStore,
+		backend_name: &crate::types::agent::ResourceName,
+	) -> Option<crate::http::auth::SubscriptionPassthroughAuth> {
+		let sub_backend_name = crate::types::agent::BackendTargetRef::Backend {
+			name: backend_name.name.as_ref(),
+			namespace: backend_name.namespace.as_ref(),
+			section: Some(provider.name.as_ref()),
+			kind: backend_name.kind.as_deref(),
+		};
+		let policies = binds.sub_backend_policies(sub_backend_name, Some(&provider.inline_policies));
+		match policies.backend_auth {
+			Some(BackendAuth {
+				kind: Some(BackendAuthKind::SubscriptionPassthrough(cfg)),
+				..
+			}) => Some(*cfg),
+			_ => None,
+		}
 	}
 }
 
@@ -460,6 +554,23 @@ fn preserves_gemini_signatures(provider: &AIProvider, request_model: Option<&str
 	}
 }
 
+fn normalize_codex_responses_request(req: &mut types::responses::Request, provider: &AIProvider) {
+	if !matches!(provider, AIProvider::Codex(_)) {
+		return;
+	}
+	match &mut req.rest {
+		serde_json::Value::Object(map) => {
+			map.insert("store".to_string(), serde_json::Value::Bool(false));
+		},
+		serde_json::Value::Null => {
+			let mut map = serde_json::Map::new();
+			map.insert("store".to_string(), serde_json::Value::Bool(false));
+			req.rest = serde_json::Value::Object(map);
+		},
+		_ => {},
+	}
+}
+
 fn render_openai_responses(
 	req: types::ChatRequest,
 	ctx: &ChatRequestContext<'_>,
@@ -467,11 +578,13 @@ fn render_openai_responses(
 	match req {
 		types::ChatRequest::Responses(mut req) => {
 			apply_openai_moderation(&mut req.moderation, ctx)?;
+			normalize_codex_responses_request(&mut req, ctx.provider);
 			serde_json::to_vec(&req).map_err(AIError::RequestMarshal)
 		},
 		types::ChatRequest::Messages(req) => {
 			let mut translated = conversion::responses::from_messages::translate_request(&req)?;
 			apply_openai_moderation(&mut translated.moderation, ctx)?;
+			normalize_codex_responses_request(&mut translated, ctx.provider);
 			serde_json::to_vec(&translated).map_err(AIError::RequestMarshal)
 		},
 		_ => Err(AIError::UnsupportedConversion(strng::literal!(
@@ -1393,6 +1506,21 @@ impl AIProvider {
 		bedrock_endpoint: Option<bedrock::BedrockEndpoint>,
 	) -> anyhow::Result<()> {
 		if matches!(route_type, RouteType::Passthrough | RouteType::Detect) {
+			if matches!(self, AIProvider::Codex(_)) {
+				let current_path = req.uri().path();
+				if current_path == "/v1/responses" {
+					http::modify_req_uri(req, |uri| {
+						Self::set_path_and_query(uri, "/backend-api/codex/responses")
+					})?;
+				} else if !is_allowed_codex_passthrough_path(current_path) {
+					return Err(
+						AIError::UnsupportedConversion(strng::format!(
+							"codex passthrough does not support path {current_path}"
+						))
+						.into(),
+					);
+				}
+			}
 			if route_type == RouteType::Detect
 				&& let AIProvider::Custom(provider) = self
 				&& let Some(path) = provider.formats.iter().find_map(|f| {
@@ -1488,20 +1616,27 @@ impl AIProvider {
 				})?;
 				Ok(())
 			}),
-			AIProvider::Codex(_) => http::modify_req(req, |req| {
-				http::modify_uri(req, |uri| {
-					let path = format!(
-						"{}{}",
-						path_prefix.map_or(codex::DEFAULT_BASE_PATH, |prefix| {
-							prefix.trim_end_matches('/')
-						}),
-						codex::path_suffix(route_type)
-					);
-					Self::set_path_and_query(uri, &path)?;
-					Ok(())
+			AIProvider::Codex(_) => {
+				let suffix = codex::path_suffix(route_type).ok_or_else(|| {
+					AIError::UnsupportedConversion(strng::format!(
+						"route {route_type:?} is not supported for codex"
+					))
 				})?;
-				Ok(())
-			}),
+				http::modify_req(req, |req| {
+					http::modify_uri(req, |uri| {
+						let path = format!(
+							"{}{}",
+							path_prefix.map_or(codex::DEFAULT_BASE_PATH, |prefix| {
+								prefix.trim_end_matches('/')
+							}),
+							suffix
+						);
+						Self::set_path_and_query(uri, &path)?;
+						Ok(())
+					})?;
+					Ok(())
+				})
+			},
 			AIProvider::Copilot(_) => http::modify_req(req, |req| {
 				http::modify_uri(req, |uri| {
 					let path = format!(
@@ -1702,7 +1837,11 @@ impl AIProvider {
 	) -> anyhow::Result<()> {
 		match self {
 			AIProvider::Codex(p) => {
-				codex::Provider::set_required_headers(req.headers_mut(), p.account_id_override.as_deref());
+				codex::Provider::set_required_headers(
+					req.headers_mut(),
+					p.account_id_override.as_deref(),
+					p.default_account_id.as_deref(),
+				);
 				Ok(())
 			},
 			AIProvider::Copilot(_) => {
@@ -2400,6 +2539,12 @@ impl AIProvider {
 		{
 			body.remove("model");
 		}
+		if matches!(self, AIProvider::Codex(_))
+			&& let types::detect::Request::Json(body) = &mut req
+			&& let Some(body) = body.as_object_mut()
+		{
+			body.insert("store".to_string(), serde_json::Value::Bool(false));
+		}
 
 		self
 			.process_non_chat_request(
@@ -2478,10 +2623,12 @@ impl AIProvider {
 		match self {
 			AIProvider::Custom(_)
 			| AIProvider::OpenAI(_)
-			| AIProvider::Codex(_)
 			| AIProvider::Azure(_)
 			| AIProvider::Gemini(_)
 			| AIProvider::Anthropic(_) => serde_json::to_vec(req).map_err(AIError::RequestMarshal),
+			AIProvider::Codex(_) => Err(AIError::UnsupportedConversion(strng::literal!(
+				"embeddings not supported for codex"
+			))),
 			AIProvider::Copilot(_) => conversion::copilot::from_embeddings::translate(req),
 			AIProvider::Vertex(p) => {
 				let (body, state) = conversion::vertex::from_embeddings::translate(req, p)?;
@@ -2496,11 +2643,13 @@ impl AIProvider {
 		match self {
 			AIProvider::Custom(_)
 			| AIProvider::OpenAI(_)
-			| AIProvider::Codex(_)
 			| AIProvider::Copilot(_)
 			| AIProvider::Azure(_)
 			| AIProvider::Gemini(_)
 			| AIProvider::Anthropic(_) => serde_json::to_vec(req).map_err(AIError::RequestMarshal),
+			AIProvider::Codex(_) => Err(AIError::UnsupportedConversion(strng::literal!(
+				"rerank not supported for codex"
+			))),
 			AIProvider::Vertex(p) => conversion::vertex::from_rerank::translate(req, p),
 			AIProvider::Bedrock(p) => conversion::bedrock::from_rerank::translate(req, p),
 		}
@@ -3687,10 +3836,7 @@ impl AIProvider {
 		match (self, req.input_format) {
 			(AIProvider::Custom(_), InputFormat::Embeddings) => Ok(bytes.clone()),
 			(
-				AIProvider::OpenAI(_)
-				| AIProvider::Codex(_)
-				| AIProvider::Copilot(_)
-				| AIProvider::Azure(_),
+				AIProvider::OpenAI(_) | AIProvider::Copilot(_) | AIProvider::Azure(_),
 				InputFormat::Embeddings,
 			) => {
 				// Passthrough; nothing needed
@@ -3725,10 +3871,7 @@ impl AIProvider {
 			},
 			(AIProvider::Custom(_), InputFormat::Rerank) => Ok(bytes.clone()),
 			(
-				AIProvider::OpenAI(_)
-				| AIProvider::Codex(_)
-				| AIProvider::Copilot(_)
-				| AIProvider::Azure(_),
+				AIProvider::OpenAI(_) | AIProvider::Copilot(_) | AIProvider::Azure(_),
 				InputFormat::Rerank,
 			) => Ok(bytes.clone()),
 			(AIProvider::Bedrock(_), InputFormat::Rerank) => {
@@ -3745,6 +3888,19 @@ impl AIProvider {
 			))),
 		}
 	}
+}
+
+fn is_allowed_codex_passthrough_path(path: &str) -> bool {
+	let matches_prefix = path == codex::DEFAULT_BASE_PATH || path.starts_with("/backend-api/codex/");
+	if !matches_prefix {
+		return false;
+	}
+	!path.split('/').any(|seg| {
+		seg == ".."
+			|| seg.eq_ignore_ascii_case("%2e%2e")
+			|| seg.eq_ignore_ascii_case("%2e.")
+			|| seg.eq_ignore_ascii_case(".%2e")
+	})
 }
 
 fn query_requests_sse(uri: &::http::Uri) -> bool {
@@ -3997,3 +4153,372 @@ mod gemini_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod codex_and_backend_tests {
+	use std::time::Instant;
+
+	use ::http::HeaderName;
+
+	use super::*;
+	use crate::http::auth::{BackendAuth, BackendAuthKind, BackendInfo, SubscriptionPassthroughAuth};
+	use crate::store::BindStore;
+	use crate::test_helpers::proxymock::setup_proxy_test;
+	use crate::types::agent::{BackendTarget, PolicyTarget, ResourceName, TargetedPolicy};
+	use crate::types::loadbalancer::EndpointSet;
+
+	fn named_openai(name: &str, inline_policies: Vec<BackendTrafficPolicy>) -> NamedAIProvider {
+		NamedAIProvider {
+			name: name.into(),
+			provider: AIProvider::OpenAI(openai::Provider {
+				model_override: None,
+				moderation: None,
+			}),
+			provider_backend: None,
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies,
+		}
+	}
+
+	async fn evict_and_wait(backend: &AIBackend, key: &str) {
+		backend.providers.evict(
+			key.into(),
+			Instant::now() + std::time::Duration::from_secs(60),
+		);
+		for _ in 0..100 {
+			let still_active = backend
+				.providers
+				.select(None, |e, last_resort| {
+					(!last_resort && e.endpoint.name.as_str() == key).then_some((1.0, ()))
+				})
+				.is_some();
+			if !still_active {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+		}
+		panic!("timed out waiting for {key} to move to rejected pool");
+	}
+
+	#[tokio::test]
+	async fn select_provider_excluding_prefers_healthy_fallback_over_evicted_last_resort() {
+		let providers = EndpointSet::new(vec![
+			vec![("primary".into(), named_openai("primary", Vec::new()))],
+			vec![("backup".into(), named_openai("backup", Vec::new()))],
+		]);
+		let backend = AIBackend::new(providers);
+		evict_and_wait(&backend, "backup").await;
+
+		// When primary is healthy and excluded, an evicted backup must NOT be chosen as last-resort.
+		let excluded = vec![strng::literal!("primary")];
+		assert!(
+			backend
+				.select_provider_excluding(None, &excluded, |_| Some(1.0))
+				.is_none(),
+			"evicted backup must not be chosen over healthy excluded primary"
+		);
+
+		// Caller's .or_else(|| select_provider(...)) then falls back to healthy primary.
+		let (selected, _handle) = backend.select_provider(None, |_| Some(1.0)).unwrap();
+		assert_eq!(selected.name, "primary");
+
+		// If primary is also evicted, select_provider_excluding still tries un-attempted backup.
+		evict_and_wait(&backend, "primary").await;
+		let (selected, _handle) = backend
+			.select_provider_excluding(None, &excluded, |_| Some(1.0))
+			.unwrap();
+		assert_eq!(selected.name, "backup");
+	}
+
+	#[test]
+	fn select_provider_excluding_skips_excluded_when_another_healthy_provider_exists() {
+		let providers = EndpointSet::new(vec![
+			vec![("primary".into(), named_openai("primary", Vec::new()))],
+			vec![("backup".into(), named_openai("backup", Vec::new()))],
+		]);
+		let backend = AIBackend::new(providers);
+		let excluded = vec![strng::literal!("primary")];
+
+		let (selected, _handle) = backend
+			.select_provider_excluding(None, &excluded, |_| Some(1.0))
+			.unwrap();
+		assert_eq!(selected.name, "backup");
+	}
+
+	#[tokio::test]
+	async fn subscription_strip_headers_and_detection_cover_inline_sub_backend_and_evicted_providers()
+	{
+		let inline_auth = SubscriptionPassthroughAuth {
+			source_header: HeaderName::from_static("x-inline-token"),
+			strip_gateway_headers: vec![HeaderName::from_static("x-inline-gw")],
+			passthrough_headers: vec![HeaderName::from_static("anthropic-beta")],
+			pool_mode_header: Some(HeaderName::from_static("x-inline-mode")),
+			seat_id_header: Some(HeaderName::from_static("x-inline-seat")),
+			..Default::default()
+		};
+		let sub_backend_auth = SubscriptionPassthroughAuth {
+			source_header: HeaderName::from_static("x-sub-token"),
+			strip_gateway_headers: vec![HeaderName::from_static("x-sub-gw")],
+			passthrough_headers: vec![HeaderName::from_static("anthropic-version")],
+			pool_mode_header: Some(HeaderName::from_static("x-sub-mode")),
+			seat_id_header: Some(HeaderName::from_static("x-sub-seat")),
+			..Default::default()
+		};
+
+		let providers = EndpointSet::new(vec![
+			vec![(
+				"seat-inline".into(),
+				named_openai(
+					"seat-inline",
+					vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+						BackendAuthKind::SubscriptionPassthrough(Box::new(inline_auth)),
+					))],
+				),
+			)],
+			vec![
+				("seat-sub".into(), named_openai("seat-sub", Vec::new())),
+				("vault".into(), named_openai("vault", Vec::new())),
+			],
+		]);
+		let backend = AIBackend::new(providers);
+		evict_and_wait(&backend, "seat-inline").await;
+
+		let backend_name = ResourceName::new("llm".into(), "default".into());
+		let mut binds = BindStore::default();
+		binds.insert_policy(TargetedPolicy {
+			key: "sub-auth".into(),
+			name: None,
+			creation_timestamp: 0,
+			inheritance: Default::default(),
+			target: PolicyTarget::Backend(BackendTarget::Backend {
+				name: "llm".into(),
+				namespace: "default".into(),
+				section: Some("seat-sub".into()),
+				kind: None,
+			}),
+			policy: BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::SubscriptionPassthrough(Box::new(sub_backend_auth)),
+			))
+			.into(),
+		});
+
+		assert!(backend.has_subscription_passthrough(&binds, &backend_name));
+		let stripped = backend.subscription_strip_headers(&binds, &backend_name);
+		for expected in [
+			"x-upstream-authorization",
+			"x-gateway-key",
+			"chatgpt-account-id",
+			"x-gateway-credential-mode",
+			"x-gateway-seat-id",
+			"x-inline-token",
+			"x-inline-gw",
+			"anthropic-beta",
+			"x-inline-mode",
+			"x-inline-seat",
+			"x-sub-token",
+			"x-sub-gw",
+			"anthropic-version",
+			"x-sub-mode",
+			"x-sub-seat",
+		] {
+			assert!(
+				stripped.contains(&HeaderName::from_static(expected)),
+				"missing {expected} in {stripped:?}"
+			);
+		}
+
+		let non_seat = AIBackend::new(EndpointSet::new(vec![vec![(
+			"plain".into(),
+			named_openai("plain", Vec::new()),
+		)]]));
+		assert!(!non_seat.has_subscription_passthrough(&binds, &backend_name));
+	}
+
+	#[test]
+	fn codex_path_restrictions_and_override_headers() {
+		let codex_provider = AIProvider::Codex(codex::Provider {
+			model_override: None,
+			account_id_override: Some(strng::literal!("acct-forced")),
+			default_account_id: Some(strng::literal!("acct-fallback")),
+		});
+
+		// Passthrough /v1/responses rewrites to /backend-api/codex/responses and overwrites caller account id.
+		let mut req = ::http::Request::builder()
+			.method("POST")
+			.uri("http://lo/v1/responses?beta=true")
+			.header("chatgpt-account-id", "acct-caller")
+			.header("x-api-key", "stale")
+			.body(Body::empty())
+			.unwrap();
+		codex_provider
+			.setup_request(
+				&mut req,
+				RouteType::Passthrough,
+				None,
+				None,
+				None,
+				false,
+				None,
+				None,
+			)
+			.unwrap();
+		assert_eq!(req.uri().path(), "/backend-api/codex/responses");
+		assert_eq!(req.uri().query(), Some("beta=true"));
+		assert_eq!(req.headers()["chatgpt-account-id"], "acct-forced");
+		assert!(!req.headers().contains_key("x-api-key"));
+
+		// /backend-api/codex/* passthrough path is allowed.
+		let mut sub = ::http::Request::builder()
+			.method("POST")
+			.uri("http://lo/backend-api/codex/responses/compact")
+			.body(Body::empty())
+			.unwrap();
+		codex_provider
+			.setup_request(
+				&mut sub,
+				RouteType::Detect,
+				None,
+				None,
+				None,
+				false,
+				None,
+				None,
+			)
+			.unwrap();
+		assert_eq!(sub.uri().path(), "/backend-api/codex/responses/compact");
+
+		// Unrelated or traversal paths on chatgpt.com are rejected.
+		for bad_path in [
+			"http://lo/backend-api/conversation",
+			"http://lo/api/auth/session",
+			"http://lo/backend-api/codex/../conversation",
+			"http://lo/backend-api/codex-other/responses",
+		] {
+			let mut bad = ::http::Request::builder()
+				.method("GET")
+				.uri(bad_path)
+				.body(Body::empty())
+				.unwrap();
+			assert!(
+				codex_provider
+					.setup_request(
+						&mut bad,
+						RouteType::Passthrough,
+						None,
+						None,
+						None,
+						false,
+						None,
+						None,
+					)
+					.is_err(),
+				"expected {bad_path} to be rejected"
+			);
+		}
+
+		// Unsupported non-chat routes fail in set_default_path as well.
+		let mut emb = ::http::Request::builder()
+			.method("POST")
+			.uri("http://lo/v1/embeddings")
+			.body(Body::empty())
+			.unwrap();
+		assert!(
+			codex_provider
+				.setup_request(
+					&mut emb,
+					RouteType::Embeddings,
+					None,
+					None,
+					None,
+					false,
+					None,
+					None,
+				)
+				.is_err()
+		);
+	}
+
+	#[tokio::test]
+	async fn codex_forces_store_false_on_direct_and_translated_responses() {
+		let inputs = setup_proxy_test("{}").unwrap().pi;
+		let backend_info = BackendInfo {
+			target: BackendTarget::Invalid,
+			call_target: Target::from(("chatgpt.com", 443)),
+			inputs,
+		};
+		let codex_provider = AIProvider::Codex(codex::Provider::default());
+
+		// Direct Responses with unset store and store=true both become store=false.
+		for payload in [
+			r#"{"model":"gpt-5","input":"hi"}"#,
+			r#"{"model":"gpt-5","input":"hi","store":true}"#,
+		] {
+			let req = ::http::Request::builder()
+				.method("POST")
+				.uri("http://lo/v1/responses")
+				.header(::http::header::CONTENT_TYPE, "application/json")
+				.body(Body::from(payload.as_bytes().to_vec()))
+				.unwrap();
+			let RequestResult::Success { request, .. } = codex_provider
+				.process_responses_request(&backend_info, None, req, false, &mut None, None)
+				.await
+				.unwrap()
+			else {
+				panic!("expected RequestResult::Success");
+			};
+			let bytes = crate::http::read_body_with_limit(request.into_body(), 64 * 1024)
+				.await
+				.unwrap();
+			let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+			assert_eq!(body.get("store"), Some(&serde_json::Value::Bool(false)));
+		}
+
+		// Translated Messages -> Responses also sets store=false.
+		let msg_req = ::http::Request::builder()
+			.method("POST")
+			.uri("http://lo/v1/messages")
+			.header(::http::header::CONTENT_TYPE, "application/json")
+			.body(Body::from(
+				br#"{"model":"gpt-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#
+					.to_vec(),
+			))
+			.unwrap();
+		let RequestResult::Success { request, .. } = codex_provider
+			.process_messages_request(&backend_info, None, msg_req, false, &mut None, None)
+			.await
+			.unwrap()
+		else {
+			panic!("expected RequestResult::Success");
+		};
+		let bytes = crate::http::read_body_with_limit(request.into_body(), 64 * 1024)
+			.await
+			.unwrap();
+		let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+		assert_eq!(body.get("store"), Some(&serde_json::Value::Bool(false)));
+
+		// Embeddings & Rerank are rejected.
+		let emb_req = serde_json::from_value::<types::embeddings::Request>(serde_json::json!({
+			"model": "text-embedding-3-small",
+			"input": "hello"
+		}))
+		.unwrap();
+		let mut llm_req = LLMRequest::default();
+		assert!(matches!(
+			codex_provider.render_embeddings_request(&emb_req, &mut llm_req),
+			Err(AIError::UnsupportedConversion(_))
+		));
+		let rerank_req = serde_json::from_value::<types::rerank::Request>(serde_json::json!({
+			"model": "rerank-v1",
+			"query": "hello",
+			"documents": ["a"]
+		}))
+		.unwrap();
+		assert!(matches!(
+			codex_provider.render_rerank_request(&rerank_req),
+			Err(AIError::UnsupportedConversion(_))
+		));
+	}
+}

@@ -20,6 +20,7 @@ export interface BudgetStatus {
 		expired: boolean;
 	};
 	onBudgetExceeded: 'Audit' | 'Block';
+	billingMode?: 'Paid' | 'Seat' | 'All' | string;
 	updatedAt: number;
 }
 

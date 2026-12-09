@@ -5078,6 +5078,7 @@ async fn convert_llm_config(
 				AIProvider::Codex(crate::llm::codex::Provider {
 					model_override: model.or_else(|| codex.model_override.clone()),
 					account_id_override: codex.account_id_override.clone(),
+					default_account_id: codex.default_account_id.clone(),
 				})
 			},
 			LocalModelAIProvider::Builtin(LocalBuiltinModelAIProvider::Gemini) => {

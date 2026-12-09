@@ -5307,6 +5307,7 @@ async fn codex_responses_sse_and_cost_projection() {
 		provider: AIProvider::Codex(codex::Provider {
 			model_override: None,
 			account_id_override: Some(strng::literal!("acct-fallback")),
+			default_account_id: None,
 		}),
 		provider_backend: Some(SimpleBackendReference::Backend(strng::format!(
 			"/{}",
@@ -5486,6 +5487,7 @@ async fn codex_responses_websocket_upgrade_proxy() {
 		provider: AIProvider::Codex(codex::Provider {
 			model_override: None,
 			account_id_override: Some(strng::literal!("acct-ws")),
+			default_account_id: None,
 		}),
 		provider_backend: Some(SimpleBackendReference::Backend(strng::format!("/{addr}"))),
 		host_override: None,
@@ -5648,6 +5650,7 @@ async fn failover_codex_429_spills_over_without_health_poisoning() {
 		provider: AIProvider::Codex(codex::Provider {
 			model_override: None,
 			account_id_override: Some(strng::literal!("acct-seat")),
+			default_account_id: None,
 		}),
 		provider_backend: Some(SimpleBackendReference::Backend(strng::format!(
 			"/{}",
@@ -6022,6 +6025,7 @@ async fn budget_exhausted_paid_allows_seat_and_blocks_spillover() {
 		provider: AIProvider::Codex(codex::Provider {
 			model_override: None,
 			account_id_override: Some(strng::literal!("acct-seat")),
+			default_account_id: None,
 		}),
 		provider_backend: Some(SimpleBackendReference::Backend(strng::format!(
 			"/{}",
@@ -6322,6 +6326,7 @@ async fn ext_authz_seat_pool_tags_mode_and_rejects_client_spoof() {
 		provider: AIProvider::Codex(codex::Provider {
 			model_override: None,
 			account_id_override: None,
+			default_account_id: None,
 		}),
 		provider_backend: Some(SimpleBackendReference::Backend(strng::format!(
 			"/{}",
