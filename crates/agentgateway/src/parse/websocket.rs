@@ -10,6 +10,7 @@ use async_openai::types::realtime::{
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::sync::CancellationToken;
 use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder, WebsocketFrameEvent};
 
 use crate::llm::policy::PromptGuard;
@@ -181,13 +182,21 @@ struct EmitOutcome {
 	degraded: bool,
 }
 
+enum PolicyCloseState {
+	Open,
+	EmitCloseFrame { frame: Bytes, err: Error },
+	ReturnError(Error),
+}
+
 struct Parser<IO> {
 	inner: IO,
 	frames: WsFrameAccumulator,
 	log: AsyncLog<LLMInfo>,
 	input_format: Option<InputFormat>,
 	session_budgets: Option<WebSocketBudgetSession>,
-	pending_close_error: Option<Error>,
+	close_state: PolicyCloseState,
+	policy_closed: bool,
+	cancel: Option<CancellationToken>,
 }
 
 impl<IO> Parser<IO> {
@@ -371,6 +380,23 @@ impl<IO> Parser<IO> {
 		}
 	}
 
+	fn has_blocking_budget(&self) -> bool {
+		self
+			.session_budgets
+			.as_ref()
+			.is_some_and(WebSocketBudgetSession::has_blocking_budget)
+	}
+
+	fn policy_closed(&self) -> bool {
+		self.policy_closed
+	}
+
+	fn trigger_cancel(&self) {
+		if let Some(cancel) = &self.cancel {
+			cancel.cancel();
+		}
+	}
+
 	fn settle_and_check_turn(&self, turn_info: &LLMInfo) -> std::io::Result<()> {
 		let Some(session) = self.session_budgets.as_ref() else {
 			return Ok(());
@@ -378,20 +404,19 @@ impl<IO> Parser<IO> {
 		session.settle_and_check_turn(turn_info)
 	}
 
-	fn emit_policy_close_or_error(
+	fn emit_close_frame_or_error(
 		&mut self,
 		buf: &mut ReadBuf<'_>,
-		orig: usize,
+		close_frame: Bytes,
 		err: Error,
 	) -> std::io::Result<()> {
-		buf.set_filled(orig);
-		let reason = err.to_string();
-		let close_frame = policy_violation_close_frame_bytes(&reason);
+		self.policy_closed = true;
 		if buf.remaining() >= close_frame.len() {
 			buf.put_slice(&close_frame);
-			self.pending_close_error = Some(err);
+			self.close_state = PolicyCloseState::ReturnError(err);
 			Ok(())
 		} else {
+			self.trigger_cancel();
 			Err(err)
 		}
 	}
@@ -432,8 +457,16 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 		cx: &mut Context<'_>,
 		buf: &mut ReadBuf<'_>,
 	) -> Poll<std::io::Result<()>> {
-		if let Some(err) = self.pending_close_error.take() {
-			return Poll::Ready(Err(err));
+		match std::mem::replace(&mut self.close_state, PolicyCloseState::Open) {
+			PolicyCloseState::Open => {},
+			PolicyCloseState::EmitCloseFrame { frame, err } => {
+				return Poll::Ready(self.emit_close_frame_or_error(buf, frame, err));
+			},
+			PolicyCloseState::ReturnError(err) => {
+				self.policy_closed = true;
+				self.trigger_cancel();
+				return Poll::Ready(Err(err));
+			},
 		}
 		let orig = buf.filled().len();
 		ready!(Pin::new(&mut self.inner).poll_read(cx, buf)?);
@@ -443,31 +476,73 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 		}
 		self.frames.push(&buf.filled()[orig..]);
 		let drained = self.frames.drain_frames_recovering();
+		let has_blocking = self.has_blocking_budget();
 		let mut metering_degraded = drained.degraded;
-		for frame in drained.frames {
-			if let WsCompletedFrame::Text { payload, .. } = frame {
-				let outcome = self.emit(payload);
-				if outcome.degraded {
-					metering_degraded = true;
-				}
-				if let Some(turn_info) = outcome.turn_info
-					&& let Err(err) = self.settle_and_check_turn(&turn_info)
-				{
-					return Poll::Ready(self.emit_policy_close_or_error(buf, orig, err));
-				}
+		let mut degraded_had_previous_bytes = drained.partial_frame_forwarded_previously;
+		let mut last_valid_end_offset = 0usize;
+		for drained_frame in drained.frames {
+			let end_offset = drained_frame.end_offset_in_latest_push;
+			let started_in_earlier_read = drained_frame.started_in_earlier_read;
+			let valid_frame = drained_frame.valid_frame;
+			match drained_frame.frame {
+				WsCompletedFrame::Text { payload, .. } => {
+					let outcome = self.emit(payload);
+					if outcome.degraded {
+						metering_degraded = true;
+						if started_in_earlier_read {
+							degraded_had_previous_bytes = true;
+						}
+						if has_blocking {
+							break;
+						}
+						continue;
+					}
+					if let Some(turn_info) = outcome.turn_info
+						&& let Err(err) = self.settle_and_check_turn(&turn_info)
+					{
+						self.policy_closed = true;
+						let close_frame = policy_violation_close_frame_bytes(&err.to_string());
+						if end_offset == 0 {
+							buf.set_filled(orig);
+							return Poll::Ready(self.emit_close_frame_or_error(buf, close_frame, err));
+						}
+						buf.set_filled(orig + end_offset);
+						self.close_state = PolicyCloseState::EmitCloseFrame {
+							frame: close_frame,
+							err,
+						};
+						return Poll::Ready(Ok(()));
+					}
+					if valid_frame {
+						last_valid_end_offset = end_offset;
+					}
+				},
+				WsCompletedFrame::Other { .. } => {
+					if valid_frame {
+						last_valid_end_offset = end_offset;
+					}
+				},
 			}
 		}
-		if metering_degraded
-			&& self
-				.session_budgets
-				.as_ref()
-				.is_some_and(WebSocketBudgetSession::has_blocking_budget)
-		{
-			return Poll::Ready(self.emit_policy_close_or_error(
-				buf,
-				orig,
-				Error::other("websocket metering degraded"),
-			));
+		if metering_degraded && has_blocking {
+			self.policy_closed = true;
+			let err = Error::other("websocket metering degraded");
+			if degraded_had_previous_bytes {
+				buf.set_filled(orig);
+				self.trigger_cancel();
+				return Poll::Ready(Err(err));
+			}
+			let close_frame = policy_violation_close_frame_bytes(&err.to_string());
+			if last_valid_end_offset == 0 {
+				buf.set_filled(orig);
+				return Poll::Ready(self.emit_close_frame_or_error(buf, close_frame, err));
+			}
+			buf.set_filled(orig + last_valid_end_offset);
+			self.close_state = PolicyCloseState::EmitCloseFrame {
+				frame: close_frame,
+				err,
+			};
+			return Poll::Ready(Ok(()));
 		}
 		Poll::Ready(Ok(()))
 	}
@@ -488,7 +563,9 @@ where
 		log,
 		input_format,
 		session_budgets: None,
-		pending_close_error: None,
+		close_state: PolicyCloseState::Open,
+		policy_closed: false,
+		cancel: None,
 	}
 }
 
@@ -510,8 +587,62 @@ where
 		log,
 		input_format: Some(input_format),
 		session_budgets,
-		pending_close_error: None,
+		close_state: PolicyCloseState::Open,
+		policy_closed: false,
+		cancel: None,
 	}
+}
+
+/// Proxies a metered WebSocket session with per-turn budget settlement and enforcement,
+/// cancelling both directions immediately when a policy close occurs.
+pub async fn proxy_metered_websocket<C, S>(
+	client: C,
+	server: S,
+	log: AsyncLog<LLMInfo>,
+	frame_limit: usize,
+	input_format: InputFormat,
+	session_budgets: Option<WebSocketBudgetSession>,
+) where
+	C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+	let (mut client_reader, mut client_writer) = tokio::io::split(client);
+	let (server_reader, mut server_writer) = tokio::io::split(server);
+	let cancel = CancellationToken::new();
+	let mut server_parser = Parser {
+		inner: server_reader,
+		frames: WsFrameAccumulator::new(frame_limit),
+		log,
+		input_format: Some(input_format),
+		session_budgets,
+		close_state: PolicyCloseState::Open,
+		policy_closed: false,
+		cancel: Some(cancel.clone()),
+	};
+
+	let upstream_to_downstream = async {
+		let copy_res = tokio::io::copy(&mut server_parser, &mut client_writer).await;
+		if copy_res.is_err() || server_parser.policy_closed() {
+			cancel.cancel();
+		}
+		let _ = client_writer.flush().await;
+		let _ = client_writer.shutdown().await;
+		drop(client_writer);
+		drop(server_parser);
+	};
+
+	let downstream_to_upstream = async {
+		tokio::select! {
+			biased;
+			_ = cancel.cancelled() => {},
+			_ = tokio::io::copy(&mut client_reader, &mut server_writer) => {},
+		}
+		let _ = server_writer.shutdown().await;
+		drop(server_writer);
+		drop(client_reader);
+	};
+
+	tokio::join!(upstream_to_downstream, downstream_to_upstream);
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +757,9 @@ struct WsFrameAccumulator {
 	in_text_message: bool,
 	skip_current_frame: bool,
 	skip_text_message: bool,
+	latest_push_start_in_pending: usize,
+	latest_push_len: usize,
+	current_frame_has_previous_bytes: bool,
 }
 
 enum WsCompletedFrame {
@@ -633,12 +767,21 @@ enum WsCompletedFrame {
 	Other { raw: Bytes },
 }
 
-struct DrainResult {
-	frames: Vec<WsCompletedFrame>,
-	oversized: bool,
-	degraded: bool,
+struct DrainedFrame {
+	frame: WsCompletedFrame,
+	end_offset_in_latest_push: usize,
+	started_in_earlier_read: bool,
+	valid_frame: bool,
 }
 
+struct DrainResult {
+	frames: Vec<DrainedFrame>,
+	oversized: bool,
+	degraded: bool,
+	partial_frame_forwarded_previously: bool,
+}
+
+#[derive(Debug)]
 struct FrameTooLarge;
 
 impl WsFrameAccumulator {
@@ -653,10 +796,23 @@ impl WsFrameAccumulator {
 			in_text_message: false,
 			skip_current_frame: false,
 			skip_text_message: false,
+			latest_push_start_in_pending: 0,
+			latest_push_len: 0,
+			current_frame_has_previous_bytes: false,
 		}
 	}
 
 	fn push(&mut self, data: &[u8]) {
+		if !data.is_empty()
+			&& (!self.pending.is_empty()
+				|| !self.current_frame_raw.is_empty()
+				|| !self.decoder.eof_valid()
+				|| self.skip_current_frame)
+		{
+			self.current_frame_has_previous_bytes = true;
+		}
+		self.latest_push_start_in_pending = self.pending.len();
+		self.latest_push_len = data.len();
 		self.pending.extend_from_slice(data);
 	}
 
@@ -665,13 +821,21 @@ impl WsFrameAccumulator {
 		if result.oversized {
 			return Err(FrameTooLarge);
 		}
-		Ok(result.frames)
+		Ok(result.frames.into_iter().map(|df| df.frame).collect())
+	}
+
+	fn end_offset_from_consumed(&self, consumed_from_pending: usize) -> usize {
+		consumed_from_pending
+			.saturating_sub(self.latest_push_start_in_pending)
+			.min(self.latest_push_len)
 	}
 
 	fn drain_frames_recovering(&mut self) -> DrainResult {
 		let mut frames = Vec::new();
 		let mut oversized = false;
 		let mut degraded = false;
+		let mut partial_frame_forwarded_previously = false;
+		let mut consumed_from_pending = 0usize;
 		// The decoder unmasks payloads in place; preserve pending for raw forwarding.
 		let mut copy = self.pending.to_vec();
 		let mut remaining = copy.as_mut_slice();
@@ -683,6 +847,12 @@ impl WsFrameAccumulator {
 					// clear accumulator state so the proxy makes progress rather than
 					// retrying the same bytes and stalling indefinitely.
 					if !self.pending.is_empty() {
+						consumed_from_pending += self.pending.len();
+						let end_offset_in_latest_push = self.end_offset_from_consumed(consumed_from_pending);
+						let started_in_earlier_read = self.current_frame_has_previous_bytes;
+						if started_in_earlier_read {
+							partial_frame_forwarded_previously = true;
+						}
 						let raw = self.pending.split().freeze();
 						self.current_frame_raw.clear();
 						self.text_raw.clear();
@@ -690,8 +860,14 @@ impl WsFrameAccumulator {
 						self.in_text_message = false;
 						self.skip_current_frame = false;
 						self.skip_text_message = false;
+						self.current_frame_has_previous_bytes = false;
 						degraded = true;
-						frames.push(WsCompletedFrame::Other { raw });
+						frames.push(DrainedFrame {
+							frame: WsCompletedFrame::Other { raw },
+							end_offset_in_latest_push,
+							started_in_earlier_read,
+							valid_frame: false,
+						});
 					}
 					break;
 				},
@@ -700,6 +876,7 @@ impl WsFrameAccumulator {
 				break;
 			}
 
+			consumed_from_pending += ret.consumed_bytes;
 			let raw_chunk = self.pending.split_to(ret.consumed_bytes).freeze();
 			let payload_slice = &remaining[..ret.consumed_bytes];
 
@@ -713,6 +890,9 @@ impl WsFrameAccumulator {
 					if frame_info.opcode == Opcode::Text {
 						if self.in_text_message {
 							degraded = true;
+							if self.current_frame_has_previous_bytes {
+								partial_frame_forwarded_previously = true;
+							}
 						}
 						self.in_text_message = true;
 						self.text_raw.clear();
@@ -726,11 +906,17 @@ impl WsFrameAccumulator {
 							> self.frame_limit as u64;
 						if frame_info.reserved != 0 {
 							degraded = true;
+							if self.current_frame_has_previous_bytes {
+								partial_frame_forwarded_previously = true;
+							}
 							self.skip_text_message = true;
 						}
 						if exceeds_frame_limit || exceeds_message_limit {
 							oversized = true;
 							degraded = true;
+							if self.current_frame_has_previous_bytes {
+								partial_frame_forwarded_previously = true;
+							}
 							self.skip_text_message = true;
 						}
 						if self.skip_text_message {
@@ -745,6 +931,9 @@ impl WsFrameAccumulator {
 					} else if frame_info.payload_length > self.frame_limit as u64 {
 						oversized = true;
 						degraded = true;
+						if self.current_frame_has_previous_bytes {
+							partial_frame_forwarded_previously = true;
+						}
 						self.skip_current_frame = true;
 						self.current_frame_raw.clear();
 					} else {
@@ -761,6 +950,9 @@ impl WsFrameAccumulator {
 							{
 								oversized = true;
 								degraded = true;
+								if self.current_frame_has_previous_bytes {
+									partial_frame_forwarded_previously = true;
+								}
 								self.skip_text_message = true;
 								self.skip_current_frame = true;
 								self.text_payload.clear();
@@ -776,6 +968,9 @@ impl WsFrameAccumulator {
 					frame_info,
 					original_opcode,
 				}) => {
+					let end_offset_in_latest_push = self.end_offset_from_consumed(consumed_from_pending);
+					let started_in_earlier_read = self.current_frame_has_previous_bytes;
+					self.current_frame_has_previous_bytes = false;
 					if self.skip_current_frame {
 						self.skip_current_frame = false;
 						self.current_frame_raw.clear();
@@ -789,7 +984,12 @@ impl WsFrameAccumulator {
 					} else if frame_info.opcode.is_control() {
 						self.current_frame_raw.extend_from_slice(&raw_chunk);
 						let raw = self.current_frame_raw.split().freeze();
-						frames.push(WsCompletedFrame::Other { raw });
+						frames.push(DrainedFrame {
+							frame: WsCompletedFrame::Other { raw },
+							end_offset_in_latest_push,
+							started_in_earlier_read,
+							valid_frame: true,
+						});
 					} else if original_opcode == Opcode::Text {
 						self.current_frame_raw.extend_from_slice(&raw_chunk);
 						self
@@ -799,12 +999,22 @@ impl WsFrameAccumulator {
 							self.in_text_message = false;
 							let raw = self.text_raw.split().freeze();
 							let payload = self.text_payload.split().freeze();
-							frames.push(WsCompletedFrame::Text { raw, payload });
+							frames.push(DrainedFrame {
+								frame: WsCompletedFrame::Text { raw, payload },
+								end_offset_in_latest_push,
+								started_in_earlier_read,
+								valid_frame: true,
+							});
 						}
 					} else {
 						self.current_frame_raw.extend_from_slice(&raw_chunk);
 						let raw = self.current_frame_raw.split().freeze();
-						frames.push(WsCompletedFrame::Other { raw });
+						frames.push(DrainedFrame {
+							frame: WsCompletedFrame::Other { raw },
+							end_offset_in_latest_push,
+							started_in_earlier_read,
+							valid_frame: true,
+						});
 					}
 				},
 				None => {
@@ -815,10 +1025,14 @@ impl WsFrameAccumulator {
 			}
 			remaining = &mut remaining[ret.consumed_bytes..];
 		}
+		if degraded && self.current_frame_has_previous_bytes {
+			partial_frame_forwarded_previously = true;
+		}
 		DrainResult {
 			frames,
 			oversized,
 			degraded,
+			partial_frame_forwarded_previously,
 		}
 	}
 }
@@ -969,20 +1183,12 @@ pub async fn guarded_realtime_proxy<C, S>(
 				};
 				accum.push(&read_buf[..n]);
 				let drained = accum.drain_frames_recovering();
-				if drained.degraded && has_blocking_budget {
-					let _ = client_tx
-						.send(policy_violation_close_frame_bytes(
-							"websocket metering degraded",
-						))
-						.await;
-					return GuardedProxyExit::PolicyViolation;
-				}
-				if drained.oversized {
-					return GuardedProxyExit::FrameTooLarge;
-				}
 
-				for frame in drained.frames {
-					match frame {
+				for drained_frame in drained.frames {
+					if !drained_frame.valid_frame && has_blocking_budget {
+						break;
+					}
+					match drained_frame.frame {
 						WsCompletedFrame::Text { raw, payload } => {
 							let Ok(text) = std::str::from_utf8(&payload) else {
 								if has_blocking_budget {
@@ -1068,6 +1274,7 @@ pub async fn guarded_realtime_proxy<C, S>(
 									if let Some(usage) = done_event.response.usage.as_ref()
 										&& settle_realtime_usage(usage, &log_clone, session_budgets.as_ref()).is_err()
 									{
+										let _ = client_tx.send(raw).await;
 										let _ = client_tx
 											.send(policy_violation_close_frame_bytes("budget exceeded"))
 											.await;
@@ -1085,6 +1292,7 @@ pub async fn guarded_realtime_proxy<C, S>(
 												&& settle_realtime_usage(usage, &log_clone, session_budgets.as_ref())
 													.is_err()
 											{
+												let _ = client_tx.send(raw).await;
 												let _ = client_tx
 													.send(policy_violation_close_frame_bytes("budget exceeded"))
 													.await;
@@ -1123,6 +1331,17 @@ pub async fn guarded_realtime_proxy<C, S>(
 							let _ = client_tx.send(raw).await;
 						},
 					}
+				}
+				if drained.degraded && has_blocking_budget {
+					let _ = client_tx
+						.send(policy_violation_close_frame_bytes(
+							"websocket metering degraded",
+						))
+						.await;
+					return GuardedProxyExit::PolicyViolation;
+				}
+				if drained.oversized {
+					return GuardedProxyExit::FrameTooLarge;
 				}
 			}
 			GuardedProxyExit::Clean
@@ -1634,18 +1853,22 @@ mod tests {
 		let n1 = wrapped.read(&mut buf).await.expect("turn 1 passes");
 		assert!(n1 > 0);
 
-		server_io
-			.write_all(&encode_ws_text_frame(turn2.to_string().as_bytes()))
-			.await
-			.unwrap();
+		let turn2_frame = encode_ws_text_frame(turn2.to_string().as_bytes());
+		server_io.write_all(&turn2_frame).await.unwrap();
 		drop(server_io);
 
 		let n2 = wrapped
 			.read(&mut buf)
 			.await
+			.expect("triggering terminal frame is preserved before close");
+		assert_eq!(&buf[..n2], turn2_frame.as_ref());
+
+		let n3 = wrapped
+			.read(&mut buf)
+			.await
 			.expect("close frame precedes error");
 		assert_eq!(
-			&buf[..n2],
+			&buf[..n3],
 			policy_violation_close_frame_bytes("budget exceeded").as_ref()
 		);
 
@@ -1881,10 +2104,8 @@ mod tests {
 			"type": "response.output_text.delta",
 			"delta": "should never be forwarded"
 		});
-		server_app
-			.write_all(&encode_ws_text_frame(turn2.to_string().as_bytes()))
-			.await
-			.unwrap();
+		let turn2_frame = encode_ws_text_frame(turn2.to_string().as_bytes());
+		server_app.write_all(&turn2_frame).await.unwrap();
 		server_app
 			.write_all(&encode_ws_text_frame(turn3.to_string().as_bytes()))
 			.await
@@ -1892,7 +2113,11 @@ mod tests {
 
 		let mut remaining_client = Vec::new();
 		client_app.read_to_end(&mut remaining_client).await.unwrap();
-		assert_policy_violation_close_frame(&remaining_client, "budget exceeded");
+		assert!(
+			remaining_client.starts_with(turn2_frame.as_ref()),
+			"settled terminal frame must be forwarded before close frame"
+		);
+		assert_policy_violation_close_frame(&remaining_client[turn2_frame.len()..], "budget exceeded");
 
 		// Both directions must be closed once the close frame is emitted.
 		let mut server_drain = Vec::new();
@@ -1969,5 +2194,451 @@ mod tests {
 		assert!(server_drain.is_empty());
 
 		proxy_task.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn parser_delivers_multiread_terminal_event_followed_by_frame_aligned_close() {
+		let (mut server_io, client_io) = tokio::io::duplex(16384);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-5"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			50,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let terminal = serde_json::json!({
+			"type": "response.completed",
+			"padding": "p".repeat(4200),
+			"response": {
+				"id": "resp_4k_terminal",
+				"model": "gpt-5",
+				"usage": {
+					"input_tokens": 40,
+					"output_tokens": 30,
+					"total_tokens": 70
+				}
+			}
+		});
+		let terminal_frame = encode_ws_text_frame(terminal.to_string().as_bytes());
+		assert!(terminal_frame.len() > 4096);
+		let trailing_next_frame =
+			encode_ws_text_frame(br#"{"type":"response.output_text.delta","delta":"must be stripped"}"#);
+		let mut wire = BytesMut::from(terminal_frame.as_ref());
+		// Append partial trailing bytes of a subsequent frame in the same final write.
+		wire.extend_from_slice(&trailing_next_frame[..16]);
+
+		let writer = tokio::spawn(async move {
+			for chunk in wire.chunks(900) {
+				server_io.write_all(chunk).await.unwrap();
+				tokio::task::yield_now().await;
+			}
+		});
+
+		let mut wrapped = parser_for_session(
+			client_io,
+			log,
+			64 * 1024,
+			InputFormat::Responses,
+			Some(session),
+		)
+		.await;
+		let mut delivered = Vec::new();
+		let mut read_buf = [0u8; 1024];
+		let err = loop {
+			match wrapped.read(&mut read_buf).await {
+				Ok(0) => panic!("expected budget exceeded error after close frame"),
+				Ok(n) => delivered.extend_from_slice(&read_buf[..n]),
+				Err(err) => break err,
+			}
+		};
+		assert!(err.to_string().contains("budget exceeded"), "{err}");
+		writer.await.unwrap();
+
+		let expected_close = policy_violation_close_frame_bytes("budget exceeded");
+		assert_eq!(
+			delivered.len(),
+			terminal_frame.len() + expected_close.len(),
+			"delivered bytes must contain exact terminal frame and close frame with zero trailing bytes"
+		);
+		let mut decoder = WsFrameAccumulator::new(64 * 1024);
+		decoder.push(&delivered);
+		let frames = decoder.drain_frames().unwrap();
+		assert_eq!(frames.len(), 2);
+		assert!(matches!(
+			&frames[0],
+			WsCompletedFrame::Text { raw, .. } if raw == &terminal_frame
+		));
+		match &frames[1] {
+			WsCompletedFrame::Other { raw } => {
+				assert_policy_violation_close_frame(raw, "budget exceeded");
+			},
+			WsCompletedFrame::Text { .. } => panic!("expected close frame after terminal event"),
+		}
+	}
+
+	async fn assert_proxy_metered_closes_both_directions(input_format: InputFormat) {
+		let (mut client_app, client_proxy) = tokio::io::duplex(16384);
+		let (server_proxy, mut server_app) = tokio::io::duplex(16384);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-5"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			100,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let proxy_task = tokio::spawn(proxy_metered_websocket(
+			client_proxy,
+			server_proxy,
+			log,
+			64 * 1024,
+			input_format,
+			Some(session),
+		));
+
+		let make_turn = |id: &str, input: u64, output: u64| match input_format {
+			InputFormat::Responses => serde_json::json!({
+				"type": "response.completed",
+				"response": {
+					"id": id,
+					"model": "gpt-5",
+					"usage": {
+						"input_tokens": input,
+						"output_tokens": output,
+						"total_tokens": input + output
+					}
+				}
+			}),
+			InputFormat::Realtime => serde_json::json!({
+				"type": "response.done",
+				"event_id": id,
+				"response": {
+					"id": id,
+					"object": "realtime.response",
+					"status": "completed",
+					"output": [],
+					"usage": {
+						"input_tokens": input,
+						"output_tokens": output,
+						"total_tokens": input + output
+					}
+				}
+			}),
+			_ => unreachable!(),
+		};
+
+		let client_turn1 = encode_ws_text_frame_masked(br#"{"type":"ping"}"#, [1, 2, 3, 4]);
+		client_app.write_all(&client_turn1).await.unwrap();
+		let mut upstream_buf = vec![0u8; 4096];
+		let u1 = server_app.read(&mut upstream_buf).await.unwrap();
+		assert_eq!(&upstream_buf[..u1], client_turn1.as_ref());
+
+		let turn1_frame = encode_ws_text_frame(make_turn("turn_1", 40, 20).to_string().as_bytes());
+		server_app.write_all(&turn1_frame).await.unwrap();
+		let mut client_buf = vec![0u8; 8192];
+		let c1 = client_app.read(&mut client_buf).await.unwrap();
+		assert_eq!(&client_buf[..c1], turn1_frame.as_ref());
+
+		let turn2_frame = encode_ws_text_frame(make_turn("turn_2", 30, 25).to_string().as_bytes());
+		let trailing =
+			encode_ws_text_frame(br#"{"type":"response.output_text.delta","delta":"never delivered"}"#);
+		let mut exceed_batch = BytesMut::from(turn2_frame.as_ref());
+		exceed_batch.extend_from_slice(&trailing[..12]);
+		server_app.write_all(&exceed_batch).await.unwrap();
+
+		let mut remaining_client = Vec::new();
+		client_app.read_to_end(&mut remaining_client).await.unwrap();
+		let expected_close = policy_violation_close_frame_bytes("budget exceeded");
+		assert_eq!(
+			remaining_client.len(),
+			turn2_frame.len() + expected_close.len()
+		);
+		assert!(remaining_client.starts_with(turn2_frame.as_ref()));
+		assert_policy_violation_close_frame(&remaining_client[turn2_frame.len()..], "budget exceeded");
+
+		let mut server_drain = Vec::new();
+		server_app.read_to_end(&mut server_drain).await.unwrap();
+		assert!(server_drain.is_empty());
+
+		let post_close_client_frame =
+			encode_ws_text_frame_masked(br#"{"type":"after_close"}"#, [9, 8, 7, 6]);
+		let write_res = client_app.write_all(&post_close_client_frame).await;
+		assert!(
+			write_res.is_err(),
+			"subsequent client writes must fail after bidirectional shutdown"
+		);
+
+		proxy_task.await.unwrap();
+
+		let status = policy.status(Some("ws-tenant")).unwrap();
+		assert_eq!(status.budgets[0].usage.used, "115");
+		assert!(status.budgets[0].usage.exceeded);
+	}
+
+	#[tokio::test]
+	async fn proxy_metered_websocket_closes_both_directions_on_budget_exceed() {
+		assert_proxy_metered_closes_both_directions(InputFormat::Responses).await;
+		assert_proxy_metered_closes_both_directions(InputFormat::Realtime).await;
+	}
+
+	#[tokio::test]
+	async fn proxy_metered_websocket_multiread_oversized_frame_terminates_without_mid_payload_close_frame()
+	 {
+		let (mut client_app, client_proxy) = tokio::io::duplex(16384);
+		let (server_proxy, mut server_app) = tokio::io::duplex(16384);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			1000,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let proxy_task = tokio::spawn(proxy_metered_websocket(
+			client_proxy,
+			server_proxy,
+			log,
+			128,
+			InputFormat::Responses,
+			Some(session),
+		));
+
+		let oversized_payload = serde_json::json!({
+			"type": "response.output_text.delta",
+			"delta": "z".repeat(512),
+		})
+		.to_string();
+		let oversized_frame = encode_ws_text_frame(oversized_payload.as_bytes());
+		// First read delivers only the first 2 header bytes (0x81, 0x7e) so the frame length
+		// is not yet known; those 2 bytes are forwarded to the client.
+		server_app.write_all(&oversized_frame[..2]).await.unwrap();
+		let mut first_read = [0u8; 64];
+		let n1 = client_app.read(&mut first_read).await.unwrap();
+		assert_eq!(&first_read[..n1], &oversized_frame[..2]);
+
+		// Second read reveals payload_length > frame_limit (128). Must terminate immediately
+		// without injecting a 1008 close frame mid-frame/mid-payload, and close both sides.
+		server_app.write_all(&oversized_frame[2..]).await.unwrap();
+		let mut remaining_client = Vec::new();
+		client_app.read_to_end(&mut remaining_client).await.unwrap();
+		assert!(
+			remaining_client.is_empty(),
+			"must not inject close frame mid-payload after partial frame bytes were forwarded: {remaining_client:?}"
+		);
+
+		let mut server_drain = Vec::new();
+		server_app.read_to_end(&mut server_drain).await.unwrap();
+		assert!(server_drain.is_empty());
+
+		let post_close_write = client_app
+			.write_all(&encode_ws_text_frame_masked(
+				br#"{"type":"after"}"#,
+				[1, 2, 3, 4],
+			))
+			.await;
+		assert!(post_close_write.is_err());
+
+		proxy_task.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn guarded_realtime_settles_terminal_frame_before_trailing_degraded_frame() {
+		let (mut client_app, client_proxy) = tokio::io::duplex(16384);
+		let (server_proxy, mut server_app) = tokio::io::duplex(16384);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Realtime,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-realtime"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			100,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+		let pi = crate::test_helpers::proxymock::setup_proxy_test("{}")
+			.unwrap()
+			.pi;
+		let proxy_task = tokio::spawn(guarded_realtime_proxy(
+			client_proxy,
+			server_proxy,
+			512,
+			PromptGuard {
+				streaming: crate::llm::policy::PromptGuardStreamingMode::Enabled,
+				request: Vec::new(),
+				response: Vec::new(),
+			},
+			PolicyClient::new(pi),
+			log,
+			::http::HeaderMap::new(),
+			None,
+			crate::telemetry::log::GuardrailLog::default(),
+			Some(session),
+		));
+
+		let terminal = serde_json::json!({
+			"type": "response.done",
+			"event_id": "evt_1",
+			"response": {
+				"id": "resp_rt_1",
+				"object": "realtime.response",
+				"status": "completed",
+				"output": [],
+				"usage": {
+					"input_tokens": 60,
+					"output_tokens": 50,
+					"total_tokens": 110
+				}
+			}
+		});
+		let terminal_frame = encode_ws_text_frame(terminal.to_string().as_bytes());
+		assert!(terminal_frame.len() < 512);
+		let trailing_oversized = encode_ws_text_frame(
+			serde_json::json!({
+				"type": "response.output_text.delta",
+				"delta": "x".repeat(700),
+			})
+			.to_string()
+			.as_bytes(),
+		);
+		let mut batch = BytesMut::from(terminal_frame.as_ref());
+		batch.extend_from_slice(&trailing_oversized);
+		server_app.write_all(&batch).await.unwrap();
+
+		let mut client_drained = Vec::new();
+		client_app.read_to_end(&mut client_drained).await.unwrap();
+		assert!(client_drained.starts_with(terminal_frame.as_ref()));
+		assert_policy_violation_close_frame(&client_drained[terminal_frame.len()..], "budget exceeded");
+
+		let mut server_drain = Vec::new();
+		server_app.read_to_end(&mut server_drain).await.unwrap();
+		assert!(server_drain.is_empty());
+
+		proxy_task.await.unwrap();
+
+		let status = policy.status(Some("ws-tenant")).unwrap();
+		assert_eq!(status.budgets[0].usage.used, "110");
+		assert!(status.budgets[0].usage.exceeded);
+	}
+
+	#[tokio::test]
+	async fn parser_preserves_preceding_valid_frame_before_trailing_oversized_frame_close() {
+		let (mut server_io, client_io) = tokio::io::duplex(16384);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			1000,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let valid_delta = encode_ws_text_frame(
+			serde_json::json!({
+				"type": "response.output_text.delta",
+				"delta": "hello",
+			})
+			.to_string()
+			.as_bytes(),
+		);
+		let oversized = encode_ws_text_frame(
+			serde_json::json!({
+				"type": "response.output_text.delta",
+				"delta": "z".repeat(512),
+			})
+			.to_string()
+			.as_bytes(),
+		);
+		let mut batch = BytesMut::from(valid_delta.as_ref());
+		batch.extend_from_slice(&oversized);
+		server_io.write_all(&batch).await.unwrap();
+		drop(server_io);
+
+		let mut wrapped =
+			parser_for_session(client_io, log, 128, InputFormat::Responses, Some(session)).await;
+		let mut drained = Vec::new();
+		let err = wrapped
+			.read_to_end(&mut drained)
+			.await
+			.expect_err("must fail closed after delivering preceding valid frame and close frame");
+		assert!(
+			err.to_string().contains("websocket metering degraded"),
+			"{err}"
+		);
+		let expected_close = policy_violation_close_frame_bytes("websocket metering degraded");
+		assert_eq!(drained.len(), valid_delta.len() + expected_close.len());
+		assert!(drained.starts_with(valid_delta.as_ref()));
+		assert_policy_violation_close_frame(
+			&drained[valid_delta.len()..],
+			"websocket metering degraded",
+		);
 	}
 }
