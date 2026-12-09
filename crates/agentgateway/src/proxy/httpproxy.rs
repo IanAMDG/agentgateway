@@ -238,6 +238,8 @@ async fn apply_request_policies(
 	l: &mut RequestLog,
 	req: &mut Request,
 	rp: &mut ResponsePolicies,
+	can_use_seat: bool,
+	subscription_configs: &[auth::SubscriptionPassthroughAuth],
 ) -> Result<Option<Arc<retry::Policy>>, ProxyError> {
 	// TODO we only need allow policies to be timeout-aware because we odn't have
 	// a unified timeout guard that applies during policy evalutation
@@ -279,6 +281,8 @@ async fn apply_request_policies(
 		.budget
 		.apply_without_response("budget", c, l, req, rp.headers())
 		.await?;
+	check_route_budgets_preflight(l, can_use_seat)?;
+	strip_untrusted_seat_headers(req, subscription_configs);
 
 	pol
 		.ext_authz
@@ -413,7 +417,7 @@ async fn apply_request_policies(
 		.await?;
 
 	// Mirror is handled separately
-	crate::http::mark_sensitive_headers(req, &c.inputs.cfg.sensitive_headers);
+	mark_subscription_sensitive_headers(req, &c.inputs.cfg.sensitive_headers, subscription_configs);
 	Ok(route_retry)
 }
 
@@ -468,16 +472,24 @@ async fn apply_backend_policies(
 		.apply("backend authorization", &client, log, req, rp.headers())
 		.await?;
 
-	// Strip untrusted client-supplied internal seat-pooling headers before ext_authz runs.
-	req
-		.headers_mut()
-		.remove(auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR);
-	req.headers_mut().remove(auth::DEFAULT_SEAT_ID_HEADER_STR);
+	let sub_cfg = match backend_auth.as_ref().and_then(|a| a.kind.as_ref()) {
+		Some(auth::BackendAuthKind::SubscriptionPassthrough(cfg)) => Some(cfg.as_ref()),
+		_ => None,
+	};
+	// Strip untrusted client-supplied seat-pooling headers before backend ext_authz runs,
+	// while preserving headers already injected by gateway or route ext_authz.
+	strip_untrusted_seat_headers(req, sub_cfg.map(std::slice::from_ref).unwrap_or(&[]));
 
 	// Ext auth has no response-side
 	let _ = ext_authz
 		.apply("backend ext authz", &client, log, req, rp.headers())
 		.await?;
+
+	if let Some(cfg) = sub_cfg
+		&& auth::is_pool_exhausted(req, cfg)
+	{
+		return Err(ProxyError::NoHealthyEndpoints);
+	}
 
 	if let Some(auth) = backend_auth {
 		auth::apply_backend_auth(&backend_info, auth, req).await?;
@@ -539,7 +551,11 @@ async fn apply_backend_policies(
 		.unwrap_or(&dh)
 		.apply(req, backend_call.http_version_override);
 
-	crate::http::mark_sensitive_headers(req, &client.inputs.cfg.sensitive_headers);
+	mark_subscription_sensitive_headers(
+		req,
+		&client.inputs.cfg.sensitive_headers,
+		sub_cfg.map(std::slice::from_ref).unwrap_or(&[]),
+	);
 	Ok(())
 }
 
@@ -1132,6 +1148,27 @@ impl HTTPProxy {
 				.snapshot_on_err(log, &mut req)?;
 		}
 
+		let (can_use_seat, subscription_configs) = match selected_backend.as_ref() {
+			Ok(Some(selected)) => {
+				let binds = self.inputs.stores.read_binds();
+				let configs = match &selected.backend.backend {
+					Backend::AI(n, ai) => collect_subscription_auth_configs(ai, &binds, n),
+					_ => Vec::new(),
+				};
+				let can_use_seat = match &selected.backend.backend {
+					Backend::AI(n, ai) => ai.has_subscription_passthrough(&binds, n),
+					Backend::LLMRouter(_, _) => true,
+					_ => false,
+				};
+				(can_use_seat, configs)
+			},
+			_ => (false, Vec::new()),
+		};
+		mark_subscription_sensitive_headers(
+			&mut req,
+			&self.inputs.cfg.sensitive_headers,
+			&subscription_configs,
+		);
 		let policy_client = self.policy_client().with_parent(&req);
 		let route_retry = apply_request_policies(
 			&route_policies,
@@ -1139,6 +1176,8 @@ impl HTTPProxy {
 			log,
 			&mut req,
 			response_policies,
+			can_use_seat,
+			&subscription_configs,
 		)
 		.await;
 		let route_retry = mcp::maybe_convert_mcp_error(route_retry, request_protocol, &mut req).await;
@@ -1784,7 +1823,7 @@ pub(crate) fn resolve_backend(
 async fn handle_upgrade(
 	req_upgrade_type: RequestUpgrade,
 	mut resp: Response,
-	log: DropOnLog,
+	mut log: DropOnLog,
 	realtime_guard_context: Option<RealtimeGuardContext>,
 ) -> Result<Response, ProxyError> {
 	let RequestUpgrade {
@@ -1818,16 +1857,31 @@ async fn handle_upgrade(
 			},
 		};
 		let mut server = TokioIo::new(response_upgraded);
-		if let Some(log) = log.as_ref()
-			&& let Some(llm_req) = log.llm_request.as_ref()
-			&& matches!(
+		let ws_session = log.as_mut().and_then(|log| {
+			let llm_req = log.llm_request.as_ref()?;
+			if !matches!(
 				llm_req.input_format,
 				InputFormat::Realtime | InputFormat::Responses
 			) {
+				return None;
+			}
+			let input_format = llm_req.input_format;
 			let llm = log.llm_response.clone();
 			let llm_info = LLMInfo::new(llm_req.clone(), LLMResponse::default());
 			llm.store(Some(llm_info));
-			if llm_req.input_format == InputFormat::Realtime
+			let budgets = std::mem::take(&mut log.budgets);
+			let session_budgets =
+				(!budgets.is_empty()).then(|| parse::websocket::WebSocketBudgetSession {
+					budgets,
+					catalog: log.model_catalog.clone(),
+					credential_mode: log.credential_mode,
+					seat_id: log.seat_id.as_ref().map(ToString::to_string),
+					spilled_over: log.spilled_over,
+				});
+			Some((input_format, llm, session_budgets, log.guardrails.clone()))
+		});
+		if let Some((input_format, llm, session_budgets, guardrails)) = ws_session {
+			if input_format == InputFormat::Realtime
 				&& let Some(guard_context) = realtime_guard_context
 			{
 				parse::websocket::guarded_realtime_proxy(
@@ -1839,12 +1893,19 @@ async fn handle_upgrade(
 					llm,
 					guard_context.req_headers,
 					guard_context.request_snapshot,
-					log.guardrails.clone(),
+					guardrails,
 				)
 				.await;
 				return;
 			}
-			let mut server = parse::websocket::parser(server, llm, buffer_limit).await;
+			let mut server = parse::websocket::parser_for_session(
+				server,
+				llm,
+				buffer_limit,
+				input_format,
+				session_budgets,
+			)
+			.await;
 			let _ = agent_core::copy::copy_bidirectional(
 				&mut TokioIo::new(req),
 				&mut server,
@@ -2420,6 +2481,245 @@ fn check_request_budgets(
 	Ok(())
 }
 
+fn check_route_budgets_preflight(log: &RequestLog, can_use_seat: bool) -> Result<(), ProxyError> {
+	let mut paid_exceeded: Option<http::budget::BudgetExceeded> = None;
+	let mut seat_exceeded: Option<http::budget::BudgetExceeded> = None;
+	for budget in &log.budgets {
+		if let Some(exceeded) = budget
+			.check_for_mode(llm::CredentialBillingMode::VaultedApiKey)
+			.map_err(ProxyError::Processing)?
+			&& paid_exceeded.is_none()
+		{
+			paid_exceeded = Some(exceeded);
+		}
+		if can_use_seat
+			&& let Some(exceeded) = budget
+				.check_for_mode(llm::CredentialBillingMode::SeatPassthrough)
+				.map_err(ProxyError::Processing)?
+			&& seat_exceeded.is_none()
+		{
+			seat_exceeded = Some(exceeded);
+		}
+	}
+	if !can_use_seat {
+		if let Some(exceeded) = paid_exceeded {
+			return Err(ProxyError::BudgetExceeded(exceeded));
+		}
+		return Ok(());
+	}
+	if let (Some(seat), Some(paid)) = (seat_exceeded, paid_exceeded) {
+		let retry_after = match (seat.retry_after, paid.retry_after) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(Some(a), None) | (None, Some(a)) => Some(a),
+			(None, None) => None,
+		};
+		return Err(ProxyError::BudgetExceeded(http::budget::BudgetExceeded {
+			retry_after,
+		}));
+	}
+	Ok(())
+}
+
+fn collect_subscription_auth_configs(
+	ai: &llm::AIBackend,
+	binds: &store::BindStore,
+	backend_name: &ResourceName,
+) -> Vec<auth::SubscriptionPassthroughAuth> {
+	let mut configs = Vec::new();
+	ai.providers.any(|provider| {
+		let sub_backend_name = BackendTargetRef::Backend {
+			name: backend_name.name.as_ref(),
+			namespace: backend_name.namespace.as_ref(),
+			section: Some(provider.name.as_ref()),
+			kind: backend_name.kind.as_deref(),
+		};
+		let policies = binds.sub_backend_policies(sub_backend_name, Some(&provider.inline_policies));
+		if let Some(auth::BackendAuth {
+			kind: Some(auth::BackendAuthKind::SubscriptionPassthrough(cfg)),
+			..
+		}) = policies.backend_auth
+		{
+			configs.push(*cfg);
+		}
+		false
+	});
+	configs
+}
+
+fn mark_subscription_sensitive_headers(
+	req: &mut Request,
+	base: &[HeaderName],
+	configs: &[auth::SubscriptionPassthroughAuth],
+) {
+	if configs.is_empty() {
+		crate::http::mark_sensitive_headers(req, base);
+		return;
+	}
+	let mut sensitive = base.to_vec();
+	let mut push_unique = |name: &HeaderName| {
+		if !sensitive.contains(name) {
+			sensitive.push(name.clone());
+		}
+	};
+	for cfg in configs {
+		push_unique(&cfg.source_header);
+		for header in &cfg.strip_gateway_headers {
+			push_unique(header);
+		}
+		if let Some(header) = &cfg.pool_mode_header {
+			push_unique(header);
+		}
+		if let Some(header) = &cfg.seat_id_header {
+			push_unique(header);
+		}
+	}
+	crate::http::mark_sensitive_headers(req, &sensitive);
+}
+
+fn strip_untrusted_seat_headers(req: &mut Request, configs: &[auth::SubscriptionPassthroughAuth]) {
+	let injected = req
+		.extensions()
+		.get::<http::ext_authz::ExtAuthzInjectedHeaders>()
+		.cloned();
+	let is_trusted = |name: &HeaderName| injected.as_ref().is_some_and(|m| m.contains(name));
+	for default_name in [
+		auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+		auth::DEFAULT_SEAT_ID_HEADER_STR,
+	] {
+		let header = HeaderName::from_static(default_name);
+		if !is_trusted(&header) {
+			req.headers_mut().remove(&header);
+		}
+	}
+	for cfg in configs {
+		if let Some(header) = cfg.pool_mode_header.as_ref()
+			&& !is_trusted(header)
+		{
+			req.headers_mut().remove(header);
+		}
+		if let Some(header) = cfg.seat_id_header.as_ref()
+			&& !is_trusted(header)
+		{
+			req.headers_mut().remove(header);
+		}
+	}
+}
+
+fn collect_pool_exhausted_providers(
+	ai: &llm::AIBackend,
+	binds: &store::BindStore,
+	backend_name: &ResourceName,
+	parent_sub_cfg: Option<&auth::SubscriptionPassthroughAuth>,
+	req: &Request,
+) -> Vec<Strng> {
+	let mut exhausted = Vec::new();
+	ai.providers.any(|provider| {
+		let sub_backend_name = BackendTargetRef::Backend {
+			name: backend_name.name.as_ref(),
+			namespace: backend_name.namespace.as_ref(),
+			section: Some(provider.name.as_ref()),
+			kind: backend_name.kind.as_deref(),
+		};
+		let policies = binds.sub_backend_policies(sub_backend_name, Some(&provider.inline_policies));
+		let cfg = match policies.backend_auth.as_ref().and_then(|a| a.kind.as_ref()) {
+			Some(auth::BackendAuthKind::SubscriptionPassthrough(cfg)) => Some(cfg.as_ref()),
+			Some(_) => None,
+			None => parent_sub_cfg,
+		};
+		if let Some(cfg) = cfg
+			&& auth::is_pool_exhausted(req, cfg)
+			&& !exhausted.contains(&provider.name)
+		{
+			exhausted.push(provider.name.clone());
+		}
+		false
+	});
+	exhausted
+}
+
+fn strip_non_subscription_headers(
+	req: &mut Request,
+	backend: &Backend,
+	binds: &store::BindStore,
+	prev_attempt_was_seat: bool,
+) {
+	if let Backend::AI(n, ai) = backend {
+		for header in ai.subscription_strip_headers(binds, n) {
+			req.headers_mut().remove(&header);
+		}
+	} else if prev_attempt_was_seat {
+		for header in [
+			auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+			auth::DEFAULT_GATEWAY_KEY_HEADER_STR,
+			llm::codex::ACCOUNT_ID_HEADER_STR,
+			auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			auth::DEFAULT_SEAT_ID_HEADER_STR,
+		] {
+			req.headers_mut().remove(header);
+		}
+	}
+	if prev_attempt_was_seat {
+		req.headers_mut().remove(::http::header::AUTHORIZATION);
+		req.headers_mut().remove("x-api-key");
+	}
+}
+
+fn responses_websocket_allowed(
+	llm_request_policies: &store::LLMRequestPolicies,
+	req: &Request,
+) -> bool {
+	let Some(llm_policy) = llm_request_policies.llm.as_deref() else {
+		return false;
+	};
+	if !llm_policy.allow_responses_websocket || llm_policy.requires_request_inspection() {
+		return false;
+	}
+	if req
+		.extensions()
+		.get::<crate::http::apikey::ModelAccessPolicy>()
+		.is_some_and(|policy| !policy.allows("\0__unrestricted_model_probe__\0"))
+	{
+		return false;
+	}
+	let has_token_rate_limit = llm_request_policies
+		.local_rate_limit
+		.as_ref()
+		.is_some_and(|limits| {
+			limits
+				.iter()
+				.any(|limit| limit.spec.limit_type == http::localratelimit::RateLimitType::Tokens)
+		})
+		|| llm_request_policies
+			.remote_rate_limit
+			.as_ref()
+			.is_some_and(|limit| {
+				limit
+					.descriptors
+					.0
+					.iter()
+					.any(|entry| entry.limit_type == http::localratelimit::RateLimitType::Tokens)
+			});
+	!has_token_rate_limit
+}
+
+fn responses_websocket_not_supported_response() -> Response {
+	::http::Response::builder()
+		.status(::http::StatusCode::METHOD_NOT_ALLOWED)
+		.header(::http::header::CONTENT_TYPE, "application/json")
+		.header(::http::header::ALLOW, "POST")
+		.body(http::Body::from(
+			serde_json::json!({
+				"error": {
+					"message": "Responses WebSocket transport is not supported. Use HTTP POST instead.",
+					"type": "invalid_request_error",
+					"code": "websocket_not_supported",
+				}
+			})
+			.to_string(),
+		))
+		.expect("Responses WebSocket error response is valid")
+}
+
 fn configure_tunnel_backend_call(
 	inputs: &ProxyInputs,
 	req: &mut Request,
@@ -2740,6 +3040,8 @@ async fn make_backend_call(
 		l.credential_mode = llm::CredentialBillingMode::VaultedApiKey;
 		l.seat_id = None;
 		l.spilled_over = false;
+		l.seat_skipped = false;
+		l.upstream_responded = false;
 	});
 	let callout = req.extensions_mut().remove::<Callout>().is_some();
 	let resolved_backend;
@@ -2781,6 +3083,10 @@ async fn make_backend_call(
 	} else {
 		backend
 	};
+	if let Backend::AI(n, ai) = backend {
+		let configs = collect_subscription_auth_configs(ai, &inputs.stores.read_binds(), n);
+		mark_subscription_sensitive_headers(&mut req, &inputs.cfg.sensitive_headers, &configs);
+	}
 
 	let policy_client = PolicyClient::new(inputs.clone()).with_parent(&req);
 	let hbone_source = req
@@ -2842,12 +3148,28 @@ async fn make_backend_call(
 		}
 	});
 
+	let mut skipped_for_pool_exhausted = false;
 	let (mut backend_call, mut maybe_inference) = match backend {
 		Backend::AI(n, ai) => {
 			let affinity_key = policies
 				.session_affinity
 				.as_ref()
 				.and_then(|policy| policy.affinity_key(&req));
+			let parent_sub_cfg = match policies.backend_auth.as_ref().and_then(|a| a.kind.as_ref()) {
+				Some(auth::BackendAuthKind::SubscriptionPassthrough(cfg)) => Some(cfg.as_ref()),
+				_ => None,
+			};
+			let pool_exhausted_providers = {
+				let binds = inputs.stores.read_binds();
+				collect_pool_exhausted_providers(ai, &binds, n, parent_sub_cfg, &req)
+			};
+			skipped_for_pool_exhausted = !pool_exhausted_providers.is_empty();
+			let mut effective_excluded = attempted_providers.clone();
+			for name in &pool_exhausted_providers {
+				if !effective_excluded.contains(name) {
+					effective_excluded.push(name.clone());
+				}
+			}
 			// A provider backed by a Service is scaled by the mean health of the Service's endpoints,
 			// and is unavailable when all of them are evicted.
 			let (provider, handle) = {
@@ -2859,8 +3181,8 @@ async fn make_backend_call(
 						.and_then(|svc| svc.endpoints.mean_health()),
 					_ => Some(1.0),
 				};
-				ai.select_provider_excluding(affinity_key, attempted_providers, avail)
-					.or_else(|| ai.select_provider(affinity_key, avail))
+				ai.select_provider_excluding(affinity_key, &effective_excluded, avail)
+					.or_else(|| ai.select_provider_excluding(affinity_key, &pool_exhausted_providers, avail))
 			}
 			.ok_or(ProxyError::NoHealthyEndpoints)?;
 			attempted_providers.push(provider.name.clone());
@@ -2905,7 +3227,7 @@ async fn make_backend_call(
 				);
 				let effective_policies = provider_policies.merge(provider_backend_policies);
 
-				build_simple_backend_call(
+				let build_res = build_simple_backend_call(
 					&inputs,
 					policy_client.clone(),
 					&provider_backend.backend,
@@ -2914,7 +3236,11 @@ async fn make_backend_call(
 					&mut log,
 					hbone_source,
 				)
-				.await?
+				.await;
+				if build_res.is_err() {
+					log.add(|l| l.upstream_responded = true);
+				}
+				build_res?
 			} else {
 				let provider_defaults = match &provider.host_override {
 					Some(_) => provider_defaults,
@@ -3101,19 +3427,24 @@ async fn make_backend_call(
 			.and_then(|a| a.kind.as_ref()),
 		Some(auth::BackendAuthKind::SubscriptionPassthrough(_))
 	);
-	if prev_attempt_was_seat && !is_subscription_auth {
-		for h in [
-			::http::header::AUTHORIZATION.as_str(),
-			"x-api-key",
-			"x-gateway-key",
-			"x-upstream-authorization",
-			llm::codex::ACCOUNT_ID_HEADER_STR,
-			auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
-			auth::DEFAULT_SEAT_ID_HEADER_STR,
-		] {
-			req.headers_mut().remove(h);
+	if !is_subscription_auth {
+		let binds = inputs.stores.read_binds();
+		strip_non_subscription_headers(&mut req, backend, &binds, prev_attempt_was_seat);
+		let has_sub = match backend {
+			Backend::AI(n, ai) => ai.has_subscription_passthrough(&binds, n),
+			_ => false,
+		};
+		drop(binds);
+		if prev_attempt_was_seat {
+			log.add(|l| l.spilled_over = true);
+		} else if has_sub {
+			log.add(|l| {
+				l.seat_skipped = true;
+				if skipped_for_pool_exhausted {
+					l.spilled_over = true;
+				}
+			});
 		}
-		log.add(|l| l.spilled_over = true);
 	}
 	let backend_info = auth::BackendInfo {
 		target: backend.target(),
@@ -3207,6 +3538,15 @@ async fn make_backend_call(
 					|| (route_type == RouteType::Detect && req.uri().path().ends_with("/responses")));
 			match route_type {
 				_ if responses_ws => {
+					if !responses_websocket_allowed(&llm_request_policies, &req) {
+						return Err(ProxyError::direct_response_from(
+							ProxyResponseReason::InvalidRequest,
+							responses_websocket_not_supported_response(),
+						));
+					}
+					req
+						.headers_mut()
+						.remove(::http::header::SEC_WEBSOCKET_EXTENSIONS);
 					llm
 						.provider
 						.setup_request(
@@ -3365,6 +3705,9 @@ async fn make_backend_call(
 						)
 						.map_err(ProxyError::Processing)?;
 					if route_type == RouteType::Realtime {
+						req
+							.headers_mut()
+							.remove(::http::header::SEC_WEBSOCKET_EXTENSIONS);
 						let request_model = http::as_url(req.uri())
 							.map_err(ProxyError::Processing)?
 							.query_pairs()
@@ -3441,6 +3784,7 @@ async fn make_backend_call(
 			}
 		});
 		let resp = admin.handle(req).await;
+		log.add(|l| l.upstream_responded = true);
 		let outbound_end = Instant::now();
 		log.add(|l| {
 			l.metrics
@@ -3538,6 +3882,7 @@ async fn make_backend_call(
 		}
 	});
 	let resp = upstream.call(call).await;
+	log.add(|l| l.upstream_responded = true);
 	if let Some(span) = span.as_deref_mut() {
 		match &resp {
 			Ok(response) => span.record_http_client_status(response.status()),
@@ -3618,6 +3963,14 @@ async fn make_backend_call(
 	} else {
 		resp
 	};
+	if let Some(log) = log.as_deref()
+		&& let Some(ctx) = resp.extensions_mut().get_mut::<cel::LLMContext>()
+	{
+		ctx.credential_mode = Some(log.credential_mode);
+		ctx.seat_id = log.seat_id.clone();
+		ctx.spilled_over = log.spilled_over;
+		ctx.seat_skipped = log.seat_skipped;
+	}
 	if let Some(maybe_inference) = maybe_inference.as_mut() {
 		Box::pin(
 			maybe_inference
@@ -4175,12 +4528,19 @@ fn finalize_attempt_for_retry(
 	};
 	let end_time = agent_core::Timestamp::now();
 	// This is an intermediate retry snapshot, so a best-effort clone is fine here.
-	let mut llm_response: Option<crate::cel::LLMContext> =
-		log.llm_response.load_clone().map(|llm_info| {
+	let mut llm_response: Option<crate::cel::LLMContext> = log
+		.llm_response
+		.load_clone()
+		.map(|llm_info| {
 			crate::cel::LLMContext::from_llm_info(llm_info, Some(log.model_catalog.as_ref()))
-		});
+		})
+		.or_else(|| log.llm_request.clone().map(crate::cel::LLMContext::from));
 	if let Some(llm_response) = llm_response.as_mut() {
 		llm_response.set_token_timing(log.start.as_instant(), end_time.as_instant());
+		llm_response.credential_mode = Some(log.credential_mode);
+		llm_response.seat_id = log.seat_id.clone();
+		llm_response.spilled_over = log.spilled_over;
+		llm_response.seat_skipped = log.seat_skipped;
 	}
 	let mcp = log.mcp_status.load_clone();
 	log.finalize_request_handle_for_attempt(
@@ -4191,6 +4551,7 @@ fn finalize_attempt_for_retry(
 		llm_response.as_ref(),
 		mcp.as_ref(),
 	);
+	log.upstream_responded = false;
 }
 
 fn should_retry(

@@ -1750,8 +1750,13 @@ pub struct LLMContext {
 	pub seat_id: Option<Strng>,
 	/// Whether a 429/failure on a subscription seat spilled over to a vaulted API key fallback.
 	#[dynamic(rename = "spilledOver")]
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	#[serde(default)]
 	pub spilled_over: bool,
+	/// Whether a subscription-capable backend skipped the seat tier on the first attempt
+	/// and landed directly on a non-seat provider.
+	#[dynamic(rename = "seatSkipped")]
+	#[serde(default)]
+	pub seat_skipped: bool,
 }
 
 impl LLMContext {
@@ -1910,6 +1915,7 @@ impl From<llm::LLMRequest> for LLMContext {
 			credential_mode: None,
 			seat_id: None,
 			spilled_over: false,
+			seat_skipped: false,
 		}
 	}
 }
@@ -2680,6 +2686,7 @@ pub fn full_example_executor() -> ExecutorSerde {
 			credential_mode: None,
 			seat_id: None,
 			spilled_over: false,
+			seat_skipped: false,
 		}),
 		mcp: Some(MCPInfo {
 			method_name: Some("tools/call".into()),
