@@ -877,8 +877,8 @@ impl DropOnLog {
 		log: &RequestLog,
 		status: Option<crate::http::StatusCode>,
 	) -> bool {
-		!log.upstream_responded
-			&& status.is_some()
+		!log.upstream_dispatched
+			&& status.is_some_and(|s| s.is_client_error() || s.is_server_error())
 			&& !matches!(log.reason, Some(ProxyResponseReason::Authorization))
 	}
 
@@ -1257,7 +1257,7 @@ impl RequestLog {
 			seat_id: None,
 			spilled_over: false,
 			seat_skipped: false,
-			upstream_responded: false,
+			upstream_dispatched: false,
 		}
 	}
 
@@ -1528,7 +1528,7 @@ pub struct RequestLog {
 	pub seat_id: Option<Strng>,
 	pub spilled_over: bool,
 	pub seat_skipped: bool,
-	pub upstream_responded: bool,
+	pub upstream_dispatched: bool,
 }
 
 fn request_log_level(error: Option<&str>) -> &'static str {
@@ -3803,7 +3803,7 @@ mod tests {
 		let endpoints = crate::types::loadbalancer::EndpointSet::<()>::new_empty(1);
 		let provider = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let mut log = test_request_log();
-		log.upstream_responded = true;
+		log.upstream_dispatched = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.delegated_provider_health_policy = Some(health::Policy {
@@ -3826,7 +3826,7 @@ mod tests {
 		let provider = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let endpoint = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let mut log = test_request_log();
-		log.upstream_responded = true;
+		log.upstream_dispatched = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.delegated_provider_health_policy = Some(health::Policy {
@@ -3854,7 +3854,7 @@ mod tests {
 			.finish_request(false, Some(Duration::ZERO), None, None);
 		assert_eq!(provider.consecutive_failures(), 1);
 		let mut log = test_request_log();
-		log.upstream_responded = true;
+		log.upstream_dispatched = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.delegated_provider_health_policy = Some(health::Policy {
@@ -3878,7 +3878,7 @@ mod tests {
 		let provider = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let endpoint = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
 		let mut log = test_request_log();
-		log.upstream_responded = true;
+		log.upstream_dispatched = true;
 		log.delegated_provider_request_handle =
 			Some(endpoints.start_request("provider".into(), &provider));
 		log.request_handle = Some(endpoints.start_request("endpoint".into(), &endpoint));
@@ -3915,7 +3915,7 @@ mod tests {
 		);
 
 		let mut log = test_request_log();
-		log.upstream_responded = true;
+		log.upstream_dispatched = true;
 		log.status = Some(http::StatusCode::SERVICE_UNAVAILABLE);
 		log.reason = Some(ProxyResponseReason::Upstream);
 		log.request_handle = Some(endpoints.start_request("ep".into(), &info));
@@ -3937,7 +3937,7 @@ mod tests {
 		assert_eq!(info.consecutive_failures(), 1);
 
 		let mut log = test_request_log();
-		log.upstream_responded = false;
+		log.upstream_dispatched = false;
 		log.status = Some(http::StatusCode::TOO_MANY_REQUESTS);
 		log.reason = Some(ProxyResponseReason::RateLimit);
 		log.health_policy = Some(health::Policy {
@@ -3969,7 +3969,7 @@ mod tests {
 		});
 		let make_log = |reason: ProxyResponseReason,
 		                status: http::StatusCode,
-		                upstream_responded: bool,
+		                upstream_dispatched: bool,
 		                info: &Arc<crate::types::loadbalancer::EndpointInfo>| {
 			let mut log = test_request_log();
 			log.cel.cel_context.register_expression(expr.as_ref());
@@ -3978,7 +3978,7 @@ mod tests {
 				.body(crate::http::Body::empty())
 				.unwrap();
 			crate::proxy::httpproxy::set_final_response_fields(&mut log, &reason, &mut resp);
-			log.upstream_responded = upstream_responded;
+			log.upstream_dispatched = upstream_dispatched;
 			log.health_policy = health_policy.clone();
 			log.request_handle = Some(endpoints.start_request("ep".into(), info));
 			log
@@ -4049,6 +4049,22 @@ mod tests {
 		drop(DropOnLog::from(upstream_log));
 		assert_eq!(upstream_info.consecutive_failures(), 1);
 		assert_eq!(upstream_info.times_ejected(), 1);
+
+		// Non-error statuses with upstream_dispatched=false are not treated as gateway rejections
+		// and still record success to heal prior consecutive failures.
+		let healed_info = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
+		endpoints
+			.start_request("ep".into(), &healed_info)
+			.finish_request(false, Some(Duration::ZERO), None, None);
+		assert_eq!(healed_info.consecutive_failures(), 1);
+		let ok_log = make_log(
+			ProxyResponseReason::DirectResponse,
+			http::StatusCode::OK,
+			false,
+			&healed_info,
+		);
+		drop(DropOnLog::from(ok_log));
+		assert_eq!(healed_info.consecutive_failures(), 0);
 	}
 
 	#[test]

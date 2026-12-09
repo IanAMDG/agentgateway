@@ -6926,7 +6926,9 @@ async fn responses_websocket_rejected_without_opt_in_and_on_inspection_or_model_
 #[tokio::test]
 async fn responses_websocket_strips_extensions_and_enforces_per_turn_budget() {
 	use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-	use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder};
+	use websocket_sans_io::{
+		FrameInfo, Opcode, WebsocketFrameDecoder, WebsocketFrameEncoder, WebsocketFrameEvent,
+	};
 
 	use crate::http::apikey::LocalAPIKeys;
 	use crate::http::auth::{AuthorizationLocation, BackendAuth, BackendAuthKind};
@@ -7117,15 +7119,55 @@ async fn responses_websocket_strips_extensions_and_enforces_per_turn_budget() {
 	let turn1 = String::from_utf8_lossy(&buf[..n]);
 	assert!(turn1.contains("ws_1"), "expected turn 1 frame: {turn1}");
 
-	// Turn 2 brings cumulative usage to 70 (> 60), closing the WebSocket before passing turn 2.
+	// Turn 2 brings cumulative usage to 70 (> 60): delivers the complete turn 2 terminal frame,
+	// then emits a frame-aligned 1008 ("budget exceeded") close frame followed by EOF.
 	write_client_frame(&mut io, br#"{"type":"response.create","turn":2}"#).await;
 	let mut rest = Vec::new();
-	let _ = io.read_to_end(&mut rest).await;
-	let rest_str = String::from_utf8_lossy(&rest);
-	assert!(
-		!rest_str.contains("ws_2"),
-		"turn exceeding budget should close stream before forwarding turn 2: {rest_str}"
-	);
+	io.read_to_end(&mut rest).await.unwrap();
+
+	let mut decoder = WebsocketFrameDecoder::new();
+	let mut remaining = rest.as_mut_slice();
+	let mut decoded_text = Vec::new();
+	let mut decoded_close = None;
+	let mut active_opcode = None;
+	let mut active_close = Vec::new();
+	loop {
+		let res = decoder
+			.add_data(remaining)
+			.expect("complete valid frames before EOF");
+		if res.consumed_bytes == 0 && res.event.is_none() {
+			break;
+		}
+		let chunk = &remaining[..res.consumed_bytes];
+		match res.event {
+			Some(WebsocketFrameEvent::Start { frame_info, .. }) => {
+				active_opcode = Some(frame_info.opcode);
+				if frame_info.opcode == Opcode::ConnectionClose {
+					active_close.clear();
+				}
+			},
+			Some(WebsocketFrameEvent::PayloadChunk { .. }) => match active_opcode {
+				Some(Opcode::Text) => decoded_text.extend_from_slice(chunk),
+				Some(Opcode::ConnectionClose) => active_close.extend_from_slice(chunk),
+				_ => {},
+			},
+			Some(WebsocketFrameEvent::End { .. }) => {
+				if active_opcode == Some(Opcode::ConnectionClose) {
+					assert!(active_close.len() >= 2);
+					let code = u16::from_be_bytes([active_close[0], active_close[1]]);
+					let reason = std::str::from_utf8(&active_close[2..]).unwrap().to_string();
+					decoded_close = Some((code, reason));
+				}
+				active_opcode = None;
+			},
+			None => {},
+		}
+		remaining = &mut remaining[res.consumed_bytes..];
+	}
+	assert!(remaining.is_empty());
+	let decoded_json: serde_json::Value = serde_json::from_slice(&decoded_text).unwrap();
+	assert_eq!(decoded_json["response"]["id"], "ws_2");
+	assert_eq!(decoded_close, Some((1008, "budget exceeded".to_string())));
 
 	tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	let status = config.budget_policy.status(Some("ws-seat-tenant")).unwrap();
