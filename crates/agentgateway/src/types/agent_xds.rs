@@ -1929,6 +1929,7 @@ impl ModelRoute {
 										.collect(),
 									ttl: permissive_cel_expression_arc(diagnostics, field("cache.ttl"), &cache.ttl),
 									max_entries: http::ext_authz::effective_cache_entries(cache.max_entries as usize),
+									exclude_when_injecting: Vec::new(),
 								})
 							})
 							.transpose()?;
@@ -3480,6 +3481,7 @@ fn external_auth_from_proto(
 				key,
 				ttl,
 				max_entries,
+				exclude_when_injecting: Vec::new(),
 			})
 		})
 		.transpose()?;
