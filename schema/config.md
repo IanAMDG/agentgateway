@@ -330,6 +330,7 @@
 |`binds[].listeners[].routes[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].routes[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`binds[].listeners[].routes[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`binds[].listeners[].routes[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -480,6 +481,7 @@
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`binds[].listeners[].routes[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`binds[].listeners[].routes[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -738,7 +740,7 @@
 |`binds[].listeners[].routes[].backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`binds[].listeners[].routes[].backends[].ai`|object||
 |`binds[].listeners[].routes[].backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`binds[].listeners[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`binds[].listeners[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI`|object||
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -748,6 +750,10 @@
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`binds[].listeners[].routes[].backends[].ai.provider.codex`|object||
+|`binds[].listeners[].routes[].backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`binds[].listeners[].routes[].backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`binds[].listeners[].routes[].backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`binds[].listeners[].routes[].backends[].ai.provider.gemini`|object||
 |`binds[].listeners[].routes[].backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.provider.vertex`|object||
@@ -945,10 +951,11 @@
 |`binds[].listeners[].routes[].backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].routes[].backends[].ai.groups`|[]object||
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI`|object||
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -958,6 +965,10 @@
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex`|object||
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.gemini`|object||
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -1155,6 +1166,7 @@
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].routes[].backends[].aws`|object||
 |`binds[].listeners[].routes[].backends[].aws.agentCore`|object||
 |`binds[].listeners[].routes[].backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -1327,6 +1339,7 @@
 |`binds[].listeners[].routes[].backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].tcpRoutes`|[]object|TCP routes attached directly to this listener.|
 |`binds[].listeners[].tcpRoutes[].name`|string|Name identifying this route.|
 |`binds[].listeners[].tcpRoutes[].namespace`|string|Namespace scoping this route.|
@@ -1592,6 +1605,7 @@
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`binds[].listeners[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`binds[].listeners[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`binds[].listeners[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -1934,6 +1948,7 @@
 |`policies[].policy.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`policies[].policy.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`policies[].policy.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`policies[].policy.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`policies[].policy.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`policies[].policy.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`policies[].policy.backendTLS.key`|string|Private key file for the client certificate.|
@@ -2084,6 +2099,7 @@
 |`policies[].policy.apiKey.keys[].budgets[].limit.amount`|number||
 |`policies[].policy.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`policies[].policy.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`policies[].policy.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`policies[].policy.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`policies[].policy.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`policies[].policy.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -2342,7 +2358,7 @@
 |`backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`backends[].ai`|object||
 |`backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`backends[].ai.provider.openAI`|object||
 |`backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -2352,6 +2368,10 @@
 |`backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`backends[].ai.provider.codex`|object||
+|`backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`backends[].ai.provider.gemini`|object||
 |`backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`backends[].ai.provider.vertex`|object||
@@ -2549,10 +2569,11 @@
 |`backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`backends[].ai.groups`|[]object||
 |`backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`backends[].ai.groups[].providers[].provider.openAI`|object||
 |`backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -2562,6 +2583,10 @@
 |`backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`backends[].ai.groups[].providers[].provider.codex`|object||
+|`backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`backends[].ai.groups[].providers[].provider.gemini`|object||
 |`backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -2759,6 +2784,7 @@
 |`backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`backends[].aws`|object||
 |`backends[].aws.agentCore`|object||
 |`backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -2929,6 +2955,7 @@
 |`backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups`|[]object|routeGroups provides a set of route groups used for route delegation. This is an advanced feature<br>primarily used for testing.|
 |`routeGroups[].name`|string|Identifier for this route group, referenced by delegating routes.|
 |`routeGroups[].routes`|[]object|HTTP routes grouped together for delegation and reuse.|
@@ -3087,6 +3114,7 @@
 |`routeGroups[].routes[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups[].routes[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`routeGroups[].routes[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`routeGroups[].routes[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -3237,6 +3265,7 @@
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`routeGroups[].routes[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`routeGroups[].routes[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`routeGroups[].routes[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -3495,7 +3524,7 @@
 |`routeGroups[].routes[].backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`routeGroups[].routes[].backends[].ai`|object||
 |`routeGroups[].routes[].backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routeGroups[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routeGroups[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI`|object||
 |`routeGroups[].routes[].backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -3505,6 +3534,10 @@
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routeGroups[].routes[].backends[].ai.provider.codex`|object||
+|`routeGroups[].routes[].backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routeGroups[].routes[].backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routeGroups[].routes[].backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routeGroups[].routes[].backends[].ai.provider.gemini`|object||
 |`routeGroups[].routes[].backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.provider.vertex`|object||
@@ -3702,10 +3735,11 @@
 |`routeGroups[].routes[].backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups[].routes[].backends[].ai.groups`|[]object||
 |`routeGroups[].routes[].backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI`|object||
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -3715,6 +3749,10 @@
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex`|object||
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.gemini`|object||
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -3912,6 +3950,7 @@
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups[].routes[].backends[].aws`|object||
 |`routeGroups[].routes[].backends[].aws.agentCore`|object||
 |`routeGroups[].routes[].backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -4084,6 +4123,7 @@
 |`routeGroups[].routes[].backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`gateways`|object|gateways defines the entrypoint to the proxy, setting up ports and listeners that features (LLM, MCP, and UI) and routes can attach to.<br>Each gateway defines a port that proxy will listen on, and optionally TLS settings for that port.|
 |`gateways.*.port`|integer|port is the port to listen on for this gateway.|
 |`gateways.*.bindAddress`|string|bindAddress is the IPv4 or IPv6 address to listen on. Use `127.0.0.1` or `::1` for loopback.<br>When omitted, listens on all interfaces (`::` on Unix with IPv6 enabled, otherwise `0.0.0.0`).|
@@ -4322,6 +4362,7 @@
 |`gateways.*.listeners[].apiKey.keys[].budgets[].limit.amount`|number||
 |`gateways.*.listeners[].apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`gateways.*.listeners[].apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`gateways.*.listeners[].apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`gateways.*.listeners[].apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`gateways.*.listeners[].apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`gateways.*.listeners[].apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -4564,6 +4605,7 @@
 |`gateways.*.apiKey.keys[].budgets[].limit.amount`|number||
 |`gateways.*.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`gateways.*.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`gateways.*.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`gateways.*.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`gateways.*.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`gateways.*.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -4733,6 +4775,7 @@
 |`routes[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routes[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`routes[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`routes[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -4883,6 +4926,7 @@
 |`routes[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`routes[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`routes[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`routes[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`routes[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`routes[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`routes[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -5141,7 +5185,7 @@
 |`routes[].backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`routes[].backends[].ai`|object||
 |`routes[].backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routes[].backends[].ai.provider.openAI`|object||
 |`routes[].backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routes[].backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -5151,6 +5195,10 @@
 |`routes[].backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routes[].backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routes[].backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routes[].backends[].ai.provider.codex`|object||
+|`routes[].backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routes[].backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routes[].backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routes[].backends[].ai.provider.gemini`|object||
 |`routes[].backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routes[].backends[].ai.provider.vertex`|object||
@@ -5348,10 +5396,11 @@
 |`routes[].backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routes[].backends[].ai.groups`|[]object||
 |`routes[].backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`routes[].backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI`|object||
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -5361,6 +5410,10 @@
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routes[].backends[].ai.groups[].providers[].provider.codex`|object||
+|`routes[].backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routes[].backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routes[].backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routes[].backends[].ai.groups[].providers[].provider.gemini`|object||
 |`routes[].backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routes[].backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -5558,6 +5611,7 @@
 |`routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routes[].backends[].aws`|object||
 |`routes[].backends[].aws.agentCore`|object||
 |`routes[].backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -5730,6 +5784,7 @@
 |`routes[].backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`tcpRoutes`|[]object|tcpRoutes defines TCP routes attached to one or more named TCP/TLS gateways.|
 |`tcpRoutes[].gateways`|string|gateways attaches this route to named TCP/TLS gateways or gateway listeners.<br>This can take the form of `<gateway-name>` or `<gateway-name>/<listener-name>` to attach to a specific listener within a gateway.<br>If unset, the 'default' gateway will be used.|
 |`tcpRoutes[].name`|string|Name identifying this route.|
@@ -5817,6 +5872,10 @@
 |`llm.providers[].params.tokenize`|boolean|Whether to tokenize the request before forwarding it upstream.|
 |`llm.providers[].provider`|object|provider of the LLM we are connecting to.|
 |`llm.providers[].provider.reference`|string||
+|`llm.providers[].provider.codex`|object||
+|`llm.providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`llm.providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`llm.providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`llm.providers[].provider.custom`|object||
 |`llm.providers[].provider.custom.model`|string|Model ID to send to the provider, overriding the model in the client request.|
 |`llm.providers[].provider.custom.providerOverride`|string|Provider identity for cost-catalog lookup and telemetry. Built-in named providers<br>(cohere, mistral, ...) set this so their cost resolves under the right catalog key;<br>a bare custom provider may set it to match a catalog entry. Falls back to "custom".|
@@ -5913,6 +5972,10 @@
 |`llm.models[].params.tokenize`|boolean|Whether to tokenize the request before forwarding it upstream.|
 |`llm.models[].provider`|object|provider of the LLM we are connecting too|
 |`llm.models[].provider.reference`|string||
+|`llm.models[].provider.codex`|object||
+|`llm.models[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`llm.models[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`llm.models[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`llm.models[].provider.custom`|object||
 |`llm.models[].provider.custom.model`|string|Model ID to send to the provider, overriding the model in the client request.|
 |`llm.models[].provider.custom.providerOverride`|string|Provider identity for cost-catalog lookup and telemetry. Built-in named providers<br>(cohere, mistral, ...) set this so their cost resolves under the right catalog key;<br>a bare custom provider may set it to match a catalog entry. Falls back to "custom".|
@@ -6247,6 +6310,7 @@
 |`llm.policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`llm.policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`llm.policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`llm.policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`llm.policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`llm.policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`llm.policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -6479,6 +6543,7 @@
 |`mcp.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`mcp.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`mcp.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`mcp.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`mcp.policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`mcp.policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`mcp.policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -6629,6 +6694,7 @@
 |`mcp.policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`mcp.policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`mcp.policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`mcp.policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`mcp.policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`mcp.policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`mcp.policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -7012,6 +7078,7 @@
 |`mcp.endpoints[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`mcp.endpoints[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`mcp.endpoints[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`mcp.endpoints[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`mcp.endpoints[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`mcp.endpoints[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`mcp.endpoints[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -7162,6 +7229,7 @@
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`mcp.endpoints[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`mcp.endpoints[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`mcp.endpoints[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -7512,6 +7580,7 @@
 |`ui.policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`ui.policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`ui.policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`ui.policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`ui.policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`ui.policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`ui.policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -7822,6 +7891,24 @@ These types are used by many fields. Fields of these types link here instead of 
 |`<BackendAuth>.crossAppAccess.cache`|object|Response cache configuration. Defaults to an in-memory cache with 8192 entries and a 300s<br>TTL when the token endpoint omits `expires_in`. Set `maxEntries` to 0 to disable.|
 |`<BackendAuth>.crossAppAccess.cache.maxEntries`|integer|Maximum number of token exchange responses to keep in the cache. Set to 0 to disable.|
 |`<BackendAuth>.crossAppAccess.cache.defaultTtl`|string|TTL used when the token endpoint omits `expires_in`. Defaults to 300s.|
+|`<BackendAuth>.subscriptionPassthrough`|object|Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.<br>Forward a caller-supplied or ext_authz-injected OAuth subscription token upstream while<br>stripping gateway credentials and classifying the attempt as seat-backed usage.|
+|`<BackendAuth>.subscriptionPassthrough.sourceHeader`|string|Inbound header carrying the upstream subscription token (`x-upstream-authorization` by default).|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation`|object|Where to place the extracted subscription token on the upstream request (`Authorization: Bearer` by default).|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.header`|object|Read the credential from an HTTP header.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.header.name`|string|Header name containing the credential.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.header.prefix`|string|Prefix to remove from the header value before validation, such as `Bearer ` or `Basic `.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.queryParameter`|object|Read the credential from a URL query parameter.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.queryParameter.name`|string|Query parameter name containing the credential.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.cookie`|object|Read the credential from a request cookie.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.cookie.name`|string|Cookie name containing the credential.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.expression`|string|Read the credential from a CEL expression evaluated against the incoming request.<br>CEL expression that returns the credential string. This location can extract credentials but cannot insert them.|
+|`<BackendAuth>.subscriptionPassthrough.stripSourceHeader`|boolean|Whether to strip `source_header` before forwarding upstream when distinct from `target_location`.|
+|`<BackendAuth>.subscriptionPassthrough.stripGatewayHeaders`|[]string|Gateway credential headers stripped before upstream dispatch (`x-gateway-key` by default).|
+|`<BackendAuth>.subscriptionPassthrough.requiredPrefix`|string|Optional fail-closed token prefix (e.g. `sk-ant-oat` for Anthropic OAuth subscription tokens).|
+|`<BackendAuth>.subscriptionPassthrough.passthroughHeaders`|[]string|Companion headers preserved across passthrough (for example `chatgpt-account-id`).|
+|`<BackendAuth>.subscriptionPassthrough.requireCredential`|boolean|Fail closed with `401` when no valid subscription credential is present (`true` by default).|
+|`<BackendAuth>.subscriptionPassthrough.poolModeHeader`|string|Internal header optionally set by `ext_authz` to promote billing mode to `seat_pool`.|
+|`<BackendAuth>.subscriptionPassthrough.seatIdHeader`|string|Internal header optionally set by `ext_authz` naming the allocated seat identifier.|
 
 ### `<Guardrails>`
 
