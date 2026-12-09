@@ -31,6 +31,7 @@ type budget struct {
 		Rolling string `json:"rolling"`
 	} `json:"window"`
 	OnBudgetExceeded string `json:"onBudgetExceeded"`
+	BillingMode      string `json:"billingMode,omitempty"`
 }
 
 func keysCommand(c *client) *cobra.Command {
@@ -63,7 +64,11 @@ func keysCommand(c *client) *cobra.Command {
 				if len(key.Budgets) > 0 {
 					var parts []string
 					for _, b := range key.Budgets {
-						parts = append(parts, formatBudgetAmount(b.Limit.Unit, strconv.FormatFloat(b.Limit.Amount, 'f', -1, 64))+"/"+b.Window.Rolling)
+						part := formatBudgetAmount(b.Limit.Unit, strconv.FormatFloat(b.Limit.Amount, 'f', -1, 64)) + "/" + b.Window.Rolling
+						if b.BillingMode != "" {
+							part += " (" + b.BillingMode + ")"
+						}
+						parts = append(parts, part)
 					}
 					budgets = strings.Join(parts, ",")
 				}
@@ -159,14 +164,19 @@ func budgetsCommand(c *client) *cobra.Command {
 						End *int64 `json:"end"`
 					} `json:"window"`
 					OnBudgetExceeded string `json:"onBudgetExceeded"`
+					BillingMode      string `json:"billingMode"`
 				} `json:"budgets"`
 			}
 			if err := c.do(cmd.Context(), http.MethodGet, path, nil, &result); err != nil {
 				return err
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "KEY\tBUDGET\tUSED\tLIMIT\tREMAINING\tRESETS\tSTATUS\tACTION")
+			fmt.Fprintln(tw, "KEY\tBUDGET\tMODE\tUSED\tLIMIT\tREMAINING\tRESETS\tSTATUS\tACTION")
 			for _, b := range result.Budgets {
+				mode := b.BillingMode
+				if mode == "" {
+					mode = "-"
+				}
 				status := "ok"
 				if b.Usage.Exceeded {
 					status = "exceeded"
@@ -175,8 +185,8 @@ func budgetsCommand(c *client) *cobra.Command {
 				if b.Window.End != nil {
 					resets = time.UnixMilli(*b.Window.End).Local().Format("2006-01-02 15:04")
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					b.APIKeyName, b.Name,
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					b.APIKeyName, b.Name, mode,
 					formatBudgetAmount(b.Limit.Unit, b.Usage.Used),
 					formatBudgetAmount(b.Limit.Unit, b.Limit.Amount),
 					formatBudgetAmount(b.Limit.Unit, b.Usage.Remaining),

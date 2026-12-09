@@ -266,9 +266,14 @@ impl ModelCatalog {
 			);
 			// Last resort: the model the client asked for, before any virtual model or alias rewrite.
 			match original_model {
-				Some(original_model) if projection.status == CostLookupStatus::Missing => {
-					snapshot.project(lookup_provider, original_model.as_str(), resp, convention)
-				},
+				Some(original_model) if projection.status == CostLookupStatus::Missing => snapshot
+					.project_with_missing_trace(
+						lookup_provider,
+						original_model.as_str(),
+						resp,
+						convention,
+						record_missing,
+					),
 				_ => projection,
 			}
 		};
@@ -276,10 +281,11 @@ impl ModelCatalog {
 			let fallback_openai = provider == agent_llm::codex::Provider::NAME.as_str();
 			let projection = primary_for_provider(provider, resp, !fallback_openai);
 			if projection.status == CostLookupStatus::Missing && fallback_openai {
-				let fallback = primary_for_provider("openai", resp, true);
+				let fallback = primary_for_provider("openai", resp, false);
 				if fallback.status != CostLookupStatus::Missing {
 					return fallback;
 				}
+				return primary_for_provider(provider, resp, true);
 			}
 			projection
 		};
@@ -300,11 +306,26 @@ impl ModelCatalog {
 				service_tier: info.response.service_tier.clone(),
 				..Default::default()
 			};
+			let project_line = |model: &str| {
+				let direct = snapshot.project_with_missing_trace(provider, model, &resp, convention, false);
+				if direct.status == CostLookupStatus::Exact {
+					return Some(direct);
+				}
+				if direct.status == CostLookupStatus::Missing
+					&& provider == agent_llm::codex::Provider::NAME.as_str()
+				{
+					let fallback =
+						snapshot.project_with_missing_trace("openai", model, &resp, convention, false);
+					if fallback.status == CostLookupStatus::Exact {
+						return Some(fallback);
+					}
+				}
+				None
+			};
 			let projection = line
 				.model
 				.as_deref()
-				.map(|model| snapshot.project_with_missing_trace(provider, model, &resp, convention, false))
-				.filter(|p| p.status == CostLookupStatus::Exact)
+				.and_then(project_line)
 				.unwrap_or_else(|| primary(&resp));
 			let Some(total) = total.as_mut() else {
 				total = Some(projection);
@@ -2300,5 +2321,108 @@ mod tests {
 				.unwrap_or_else(|| panic!("{returned} does not resolve"));
 			assert_eq!(id, key, "{returned}");
 		}
+	}
+
+	#[test]
+	fn project_codex_usage_lines_fall_back_to_openai_before_primary() {
+		let catalog = model_catalog(
+			r#"{"providers":{
+				"codex":{"models":{
+					"codex-primary":{"rates":{"input":"2","output":"4"}}
+				}},
+				"openai":{"models":{
+					"subpass-openai":{"rates":{"input":"10","output":"20"}},
+					"codex-primary":{"rates":{"input":"99","output":"99"}}
+				}}
+			}}"#,
+		);
+		let line = |model: Option<&str>| agent_llm::UsageLine {
+			model: model.map(Into::into),
+			input_tokens: 1_000_000,
+			output_tokens: 1_000_000,
+			..Default::default()
+		};
+		let mut info = LLMInfo::new(
+			crate::llm::LLMRequest {
+				provider: "codex".into(),
+				request_model: "codex-primary".into(),
+				cache_convention: CacheTokenConvention::InputIncludesCache,
+				..Default::default()
+			},
+			LLMResponse {
+				provider_model: Some("codex-primary".into()),
+				usage_lines: vec![
+					line(None),
+					line(Some("subpass-openai")),
+					line(Some("unknown-model")),
+				],
+				..Default::default()
+			},
+		);
+		info.request.input_tokens = None;
+		let projection = catalog.project(&info);
+
+		assert_eq!(projection.status, CostLookupStatus::Exact);
+		// codex-primary (6) + subpass-openai via openai fallback (30) + unknown falls back to primary (6)
+		assert_eq!(projection.cost.and_then(|c| c.total().to_f64()), Some(42.0));
+	}
+
+	#[tokio::test]
+	async fn project_codex_missing_price_traces_under_codex_not_openai() {
+		use std::time::Duration;
+
+		use crate::proxy::dtrace::{DebugTracer, track_expression};
+
+		let catalog = model_catalog(
+			r#"{"providers":{
+				"openai":{"models":{"gpt-4o":{"rates":{"input":"1","output":"2"}}}}
+			}}"#,
+		);
+		const PATH: &str = "/codex-missing-trace-attribution";
+		let mut trace_rx = track_expression(Some(
+			crate::cel::Expression::new_strict(format!("request.path == '{PATH}'")).unwrap(),
+		));
+		let req = http::Request::builder()
+			.uri(format!("http://example.com{PATH}"))
+			.body(crate::http::Body::empty())
+			.unwrap();
+		let mut info = LLMInfo::new(
+			crate::llm::LLMRequest {
+				provider: "codex".into(),
+				request_model: "unpriced-codex-model".into(),
+				cache_convention: CacheTokenConvention::InputIncludesCache,
+				..Default::default()
+			},
+			LLMResponse {
+				provider_model: Some("unpriced-codex-model".into()),
+				..Default::default()
+			},
+		);
+		info.request.original_model = Some("unpriced-original-model".into());
+
+		let projection =
+			DebugTracer::maybe_scope(req, |_req| async move { catalog.project(&info) }).await;
+		assert_eq!(projection.status, CostLookupStatus::Missing);
+
+		let mut events = Vec::new();
+		while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(1), trace_rx.recv()).await {
+			let json = serde_json::to_value(&msg).unwrap();
+			if json["message"]["type"] == "policyEvent" && json["message"]["kind"] == TRACE_POLICY_KIND {
+				events.push(json["message"]["details"].clone());
+			}
+		}
+		assert_eq!(
+			events.len(),
+			1,
+			"expected exactly one missing trace: {events:?}"
+		);
+		assert_eq!(
+			events[0].get("provider").and_then(|v| v.as_str()),
+			Some("codex")
+		);
+		assert_eq!(
+			events[0].get("status").and_then(|v| v.as_str()),
+			Some("missing")
+		);
 	}
 }
