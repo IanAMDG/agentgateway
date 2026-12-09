@@ -5725,7 +5725,10 @@
         },
         "allowResponsesWebsocket": {
           "description": "Allow Responses API WebSocket upgrades on routes governed by this policy.",
-          "type": "boolean"
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -8357,6 +8360,13 @@
           "format": "uint",
           "minimum": 0,
           "default": 10000
+        },
+        "excludeWhenInjecting": {
+          "description": "Header names that, if injected by an Allow response, prevent caching that response.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,
