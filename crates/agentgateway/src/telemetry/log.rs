@@ -873,13 +873,34 @@ impl DropOnLog {
 			})
 	}
 
+	fn is_non_evicting_gateway_rejection(
+		log: &RequestLog,
+		status: Option<crate::http::StatusCode>,
+	) -> bool {
+		!log.upstream_responded
+			&& status.is_some()
+			&& matches!(
+				log.reason,
+				Some(
+					ProxyResponseReason::SubscriptionAuth
+						| ProxyResponseReason::RateLimit
+						| ProxyResponseReason::APIKeyAuth
+						| ProxyResponseReason::JwtAuth
+						| ProxyResponseReason::BasicAuth
+						| ProxyResponseReason::Oidc
+						| ProxyResponseReason::InvalidRequest
+						| ProxyResponseReason::Guardrail
+				)
+			)
+	}
+
 	fn eviction_unhealthy(
 		log: &RequestLog,
 		status: Option<crate::http::StatusCode>,
 		cel_exec: &CelLoggingExecutor<'_>,
 		health_policy: &Option<health::Policy>,
 	) -> bool {
-		if !log.upstream_responded && status.is_some() {
+		if Self::is_non_evicting_gateway_rejection(log, status) {
 			return false;
 		}
 		if log.credential_mode != llm::CredentialBillingMode::VaultedApiKey
@@ -1311,9 +1332,11 @@ impl RequestLog {
 		cel_exec: &CelLoggingExecutor<'_>,
 		health_policy: &Option<health::Policy>,
 	) {
-		// Gateway-generated rejections never reached the upstream, so leave endpoint health
-		// untouched rather than penalizing or artificially healing shared providers.
-		if !self.upstream_responded && status.is_some() {
+		// Subscription-credential, budget/rate-limit, and local validation/auth rejections
+		// never reached the upstream, so leave shared endpoint health untouched rather than
+		// penalizing or artificially healing providers (while keeping explicit authorization
+		// failover rules working).
+		if DropOnLog::is_non_evicting_gateway_rejection(self, status) {
 			return;
 		}
 		let unhealthy = DropOnLog::eviction_unhealthy(self, status, cel_exec, health_policy);

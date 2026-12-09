@@ -5277,7 +5277,7 @@ async fn provider_health_tracks_epp_failure_and_fail_open() {
 
 #[tokio::test]
 async fn codex_responses_sse_and_cost_projection() {
-	use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+	use crate::http::auth::{BackendAuth, BackendAuthKind};
 	use crate::proxy::request_builder::RequestBuilder;
 	use crate::test_helpers::proxymock::{
 		BIND_KEY, basic_named_route, setup_proxy_test, simple_bind,
@@ -5319,7 +5319,7 @@ async fn codex_responses_sse_and_cost_projection() {
 		tokenize: false,
 		inline_policies: vec![
 			BackendTrafficPolicy::BackendAuth(BackendAuth::new(
-				BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth::default())),
+				BackendAuthKind::SubscriptionPassthrough(Box::default()),
 			)),
 			BackendTrafficPolicy::AI(Arc::new(
 				serde_json::from_value(serde_json::json!({
@@ -5434,7 +5434,7 @@ async fn codex_responses_websocket_upgrade_proxy() {
 	use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 	use websocket_sans_io::{FrameInfo, Opcode, WebsocketFrameEncoder};
 
-	use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+	use crate::http::auth::{BackendAuth, BackendAuthKind};
 	use crate::test_helpers::proxymock::{
 		BIND_KEY, basic_named_route, setup_proxy_test, simple_bind,
 	};
@@ -5575,7 +5575,7 @@ async fn codex_responses_websocket_upgrade_proxy() {
 async fn failover_codex_429_spills_over_without_health_poisoning() {
 	use secrecy::SecretString;
 
-	use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+	use crate::http::auth::{BackendAuth, BackendAuthKind};
 	use crate::http::health;
 	use crate::proxy::request_builder::RequestBuilder;
 	use crate::test_helpers::proxymock::{
@@ -5662,7 +5662,7 @@ async fn failover_codex_429_spills_over_without_health_poisoning() {
 		path_prefix: None,
 		tokenize: false,
 		inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
-			BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth::default())),
+			BackendAuthKind::SubscriptionPassthrough(Box::default()),
 		))],
 	};
 	let vault_provider = NamedAIProvider {
@@ -5964,9 +5964,7 @@ async fn budget_exhausted_paid_allows_seat_and_blocks_spillover() {
 	use secrecy::SecretString;
 
 	use crate::http::apikey::LocalAPIKeys;
-	use crate::http::auth::{
-		AuthorizationLocation, BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth,
-	};
+	use crate::http::auth::{AuthorizationLocation, BackendAuth, BackendAuthKind};
 	use crate::proxy::request_builder::RequestBuilder;
 	use crate::store::RequestPolicy;
 	use crate::test_helpers::proxymock::{
@@ -6037,7 +6035,7 @@ async fn budget_exhausted_paid_allows_seat_and_blocks_spillover() {
 		path_prefix: None,
 		tokenize: false,
 		inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
-			BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth::default())),
+			BackendAuthKind::SubscriptionPassthrough(Box::default()),
 		))],
 	};
 	let vault_provider = NamedAIProvider {
@@ -6198,7 +6196,7 @@ async fn ext_authz_seat_pool_tags_mode_and_rejects_client_spoof() {
 	use crate::http::apikey::LocalAPIKeys;
 	use crate::http::auth::{
 		AuthorizationLocation, BackendAuth, BackendAuthKind, DEFAULT_CREDENTIAL_MODE_HEADER_STR,
-		DEFAULT_SEAT_ID_HEADER_STR, SubscriptionPassthroughAuth,
+		DEFAULT_SEAT_ID_HEADER_STR,
 	};
 	use crate::http::ext_authz::ExtAuthz;
 	use crate::proxy::request_builder::RequestBuilder;
@@ -6338,7 +6336,7 @@ async fn ext_authz_seat_pool_tags_mode_and_rejects_client_spoof() {
 		path_prefix: None,
 		tokenize: false,
 		inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
-			BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth::default())),
+			BackendAuthKind::SubscriptionPassthrough(Box::default()),
 		))],
 	};
 	let providers = EndpointSet::new(vec![vec![("codex-pool".into(), provider)]]);

@@ -499,6 +499,7 @@ impl CatalogSnapshot {
 		}
 	}
 
+	#[cfg(test)]
 	fn project(
 		&self,
 		provider: &str,
