@@ -1858,6 +1858,18 @@
               "required": [
                 "crossAppAccess"
               ]
+            },
+            {
+              "description": "Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.",
+              "type": "object",
+              "properties": {
+                "subscriptionPassthrough": {
+                  "$ref": "#/$defs/SubscriptionPassthroughAuth"
+                }
+              },
+              "required": [
+                "subscriptionPassthrough"
+              ]
             }
           ],
           "required": [
@@ -3079,6 +3091,87 @@
         "source"
       ]
     },
+    "SubscriptionPassthroughAuth": {
+      "description": "Forward a caller-supplied or ext_authz-injected OAuth subscription token upstream while\nstripping gateway credentials and classifying the attempt as seat-backed usage.",
+      "type": "object",
+      "properties": {
+        "sourceHeader": {
+          "description": "Inbound header carrying the upstream subscription token (`x-upstream-authorization` by default).",
+          "type": "string",
+          "default": "x-upstream-authorization"
+        },
+        "targetLocation": {
+          "description": "Where to place the extracted subscription token on the upstream request (`Authorization: Bearer` by default).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthorizationLocation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stripSourceHeader": {
+          "description": "Whether to strip `source_header` before forwarding upstream when distinct from `target_location`.",
+          "type": "boolean",
+          "default": true
+        },
+        "stripGatewayHeaders": {
+          "description": "Gateway credential headers stripped before upstream dispatch (`x-gateway-key` by default).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "x-gateway-key"
+          ]
+        },
+        "requiredPrefix": {
+          "description": "Optional fail-closed token prefix (e.g. `sk-ant-oat` for Anthropic OAuth subscription tokens).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "passthroughHeaders": {
+          "description": "Companion headers preserved across passthrough (for example `chatgpt-account-id`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requireCredential": {
+          "description": "Fail closed with `401` when no valid subscription credential is present (`true` by default).",
+          "type": "boolean",
+          "default": true
+        },
+        "poolModeHeader": {
+          "description": "Internal header optionally set by `ext_authz` to promote billing mode to `seat_pool`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "x-gateway-credential-mode"
+        },
+        "seatIdHeader": {
+          "description": "Internal header optionally set by `ext_authz` naming the allocated seat identifier.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "x-gateway-seat-id"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sourceHeader",
+        "stripSourceHeader",
+        "stripGatewayHeaders",
+        "requireCredential",
+        "poolModeHeader",
+        "seatIdHeader"
+      ]
+    },
     "BackendAuth": {
       "oneOf": [
         {
@@ -3242,6 +3335,19 @@
           },
           "required": [
             "crossAppAccess"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.",
+          "type": "object",
+          "properties": {
+            "subscriptionPassthrough": {
+              "$ref": "#/$defs/SubscriptionPassthroughAuth"
+            }
+          },
+          "required": [
+            "subscriptionPassthrough"
           ],
           "additionalProperties": false
         }

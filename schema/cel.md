@@ -150,6 +150,10 @@
 |`llm.model.reasoning.budgetTokens.min`|integer|Minimum reasoning token budget.|
 |`llm.model.reasoning.budgetTokens.max`|integer|Maximum reasoning token budget.|
 |`llm.costStatus`|enum|Possible values: `exact`, `unpriced`, `missing`, `noCatalog`, `null`.|
+|`llm.credentialMode`|enum|Billing classification of the credential used for this request (`vaulted_api_key`, `seat_passthrough`, or `seat_pool`).<br>Possible values: `vaulted_api_key`, `seat_passthrough`, `seat_pool`, `null`.|
+|`llm.seatId`|string|Optional pool seat identifier when `ext_authz` supplied a pooled seat (`seat_pool`).|
+|`llm.spilledOver`|boolean|Whether a 429/failure on a subscription seat spilled over to a vaulted API key fallback.|
+|`llm.seatSkipped`|boolean|Whether a subscription-capable backend skipped the seat tier on the first attempt<br>and landed directly on a non-seat provider.|
 |`llmRequest`|any|`llmRequest` contains the raw JSON LLM request during route and LLM policies.<br>Policies occurring after LLM processing, such as logs, will not have this field present.|
 |`source`|object|`source` contains attributes about the source of the request.|
 |`source.address`|string|The IP address of the downstream connection.|

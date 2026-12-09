@@ -1,13 +1,21 @@
 # yaml-language-server: $schema=https://agentgateway.dev/schema/config
 config:
+  # Demo/local testing only: sqlite::memory: loses budget counters on restart.
+  # Use a persistent SQLite file path or PostgreSQL URL in production so Paid
+  # spillover budgets survive process restarts.
   database:
     url: "sqlite::memory:"
+  # x-upstream-authorization and x-gateway-key (plus authorization and proxy-authorization)
+  # are redacted from trace/debug output by default. Add any custom header names here:
+  # sensitiveHeaders:
+  # - x-custom-subscription-token
 frontendPolicies:
   accessLog:
     add:
       llm.credential_mode: llm.credentialMode
       llm.seat_id: llm.seatId
       llm.spilled_over: llm.spilledOver
+      llm.seat_skipped: llm.seatSkipped
 binds:
 - port: 3000
   listeners:
@@ -49,6 +57,16 @@ binds:
           protocol:
             http:
               path: '"/authorize"'
+              # Forward verified caller identity after apiKey strips x-gateway-key.
+              addRequestHeaders:
+                x-tenant-id: apiKey.name
+              # Allocator Allow response options:
+              # - Lease granted: inject x-upstream-authorization, x-gateway-credential-mode: seat_pool,
+              #   and x-gateway-seat-id.
+              # - Pool exhausted (failover to openai-vault without health eviction): inject
+              #   x-gateway-credential-mode: pool_exhausted.
+              # - Omitting x-upstream-authorization with requireCredential: true fails closed
+              #   with a non-retryable 401 (no vault failover).
               includeResponseHeaders:
               - x-upstream-authorization
               - x-gateway-credential-mode

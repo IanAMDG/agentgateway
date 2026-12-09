@@ -3763,6 +3763,18 @@
               "required": [
                 "crossAppAccess"
               ]
+            },
+            {
+              "description": "Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.",
+              "type": "object",
+              "properties": {
+                "subscriptionPassthrough": {
+                  "$ref": "#/$defs/SubscriptionPassthroughAuth"
+                }
+              },
+              "required": [
+                "subscriptionPassthrough"
+              ]
             }
           ],
           "required": [
@@ -4999,6 +5011,79 @@
       },
       "additionalProperties": false
     },
+    "SubscriptionPassthroughAuth": {
+      "description": "Forward a caller-supplied or ext_authz-injected OAuth subscription token upstream while\nstripping gateway credentials and classifying the attempt as seat-backed usage.",
+      "type": "object",
+      "properties": {
+        "sourceHeader": {
+          "description": "Inbound header carrying the upstream subscription token (`x-upstream-authorization` by default).",
+          "type": "string",
+          "default": "x-upstream-authorization"
+        },
+        "targetLocation": {
+          "description": "Where to place the extracted subscription token on the upstream request (`Authorization: Bearer` by default).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthorizationLocation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stripSourceHeader": {
+          "description": "Whether to strip `source_header` before forwarding upstream when distinct from `target_location`.",
+          "type": "boolean",
+          "default": true
+        },
+        "stripGatewayHeaders": {
+          "description": "Gateway credential headers stripped before upstream dispatch (`x-gateway-key` by default).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "x-gateway-key"
+          ]
+        },
+        "requiredPrefix": {
+          "description": "Optional fail-closed token prefix (e.g. `sk-ant-oat` for Anthropic OAuth subscription tokens).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "passthroughHeaders": {
+          "description": "Companion headers preserved across passthrough (for example `chatgpt-account-id`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requireCredential": {
+          "description": "Fail closed with `401` when no valid subscription credential is present (`true` by default).",
+          "type": "boolean",
+          "default": true
+        },
+        "poolModeHeader": {
+          "description": "Internal header optionally set by `ext_authz` to promote billing mode to `seat_pool`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "x-gateway-credential-mode"
+        },
+        "seatIdHeader": {
+          "description": "Internal header optionally set by `ext_authz` naming the allocated seat identifier.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "x-gateway-seat-id"
+        }
+      },
+      "additionalProperties": false
+    },
     "BackendAuth": {
       "oneOf": [
         {
@@ -5158,6 +5243,19 @@
           },
           "required": [
             "crossAppAccess"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.",
+          "type": "object",
+          "properties": {
+            "subscriptionPassthrough": {
+              "$ref": "#/$defs/SubscriptionPassthroughAuth"
+            }
+          },
+          "required": [
+            "subscriptionPassthrough"
           ],
           "additionalProperties": false
         }
@@ -5624,6 +5722,10 @@
           "additionalProperties": {
             "$ref": "#/$defs/RouteType"
           }
+        },
+        "allowResponsesWebsocket": {
+          "description": "Allow Responses API WebSocket upgrades on routes governed by this policy.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -7814,6 +7916,10 @@
             }
           ]
         },
+        "billingMode": {
+          "description": "Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).",
+          "$ref": "#/$defs/BudgetBillingMode"
+        },
         "onBudgetExceeded": {
           "description": "Action taken when the budget is exceeded.",
           "$ref": "#/$defs/BudgetExceededAction"
@@ -7864,6 +7970,25 @@
       "additionalProperties": false,
       "required": [
         "rolling"
+      ]
+    },
+    "BudgetBillingMode": {
+      "oneOf": [
+        {
+          "description": "Charge and enforce only requests authenticated with vaulted paid API keys (`VaultedApiKey`).",
+          "type": "string",
+          "const": "Paid"
+        },
+        {
+          "description": "Charge and enforce only requests authenticated with subscription credentials\n(`SeatPassthrough` or `SeatPool`).",
+          "type": "string",
+          "const": "Seat"
+        },
+        {
+          "description": "Charge and enforce regardless of credential billing mode.",
+          "type": "string",
+          "const": "All"
+        }
       ]
     },
     "BudgetExceededAction": {
@@ -10073,6 +10198,18 @@
         {
           "type": "object",
           "properties": {
+            "codex": {
+              "$ref": "#/$defs/CodexProvider"
+            }
+          },
+          "required": [
+            "codex"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "gemini": {
               "$ref": "#/$defs/GeminiProvider"
             }
@@ -10248,6 +10385,33 @@
         "score",
         "block"
       ]
+    },
+    "CodexProvider": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "Model ID to send to ChatGPT Codex, overriding the model in the client request.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accountIdOverride": {
+          "description": "Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "defaultAccountId": {
+          "description": "Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "GeminiProvider": {
       "type": "object",
@@ -13475,6 +13639,18 @@
           },
           "required": [
             "reference"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "codex": {
+              "$ref": "#/$defs/CodexProvider"
+            }
+          },
+          "required": [
+            "codex"
           ],
           "additionalProperties": false
         },
