@@ -68,10 +68,10 @@ impl ProxyError {
 			ProxyError::ModelRouter(e) => e.reason(),
 			ProxyError::McpAuthenticationFailure(_, _) => ProxyResponseReason::JwtAuth,
 			ProxyError::BasicAuthenticationFailure(_) => ProxyResponseReason::BasicAuth,
-			ProxyError::APIKeyAuthenticationFailure(_)
-			| ProxyError::BackendAuthenticationFailed(
+			ProxyError::APIKeyAuthenticationFailure(_) => ProxyResponseReason::APIKeyAuth,
+			ProxyError::BackendAuthenticationFailed(
 				http::auth::BackendAuthError::SubscriptionCredential(_),
-			) => ProxyResponseReason::APIKeyAuth,
+			) => ProxyResponseReason::SubscriptionAuth,
 			ProxyError::ExternalAuthorizationFailed(_) => ProxyResponseReason::ExtAuth,
 			ProxyError::MCP(mcp::Error::RateLimited { .. }) => ProxyResponseReason::RateLimit,
 			ProxyError::MCP(mcp::Error::Authorization(..)) => ProxyResponseReason::Authorization,
@@ -138,6 +138,8 @@ pub enum ProxyResponseReason {
 	BasicAuth,
 	/// API Key authentication failed
 	APIKeyAuth,
+	/// Upstream subscription credential authentication failed
+	SubscriptionAuth,
 	/// External Authorization failed
 	ExtAuth,
 	/// Authorization failed
@@ -496,6 +498,9 @@ impl ProxyError {
 			ProxyError::ExternalAuthorizationFailed(_) | ProxyError::AuthorizationFailed => {
 				"authorization failed"
 			},
+			ProxyError::BackendAuthenticationFailed(
+				http::auth::BackendAuthError::SubscriptionCredential(_),
+			) => "upstream subscription credential authentication failed",
 			ProxyError::BackendAuthenticationFailed(_) => "backend authentication failed",
 			ProxyError::Body(_) => "request body error",
 			ProxyError::UpstreamCallFailed(e) => external_upstream_message(e),
@@ -1381,5 +1386,19 @@ mod tests {
 
 		assert_eq!(err.external_message(), "connection refused");
 		assert!(err.to_string().contains("connection refused"));
+	}
+
+	#[test]
+	fn subscription_credential_error_maps_to_distinct_reason_and_safe_message() {
+		let err = ProxyError::BackendAuthenticationFailed(
+			http::auth::BackendAuthError::subscription_credential(anyhow::anyhow!(
+				"secret-token-bytes rejected in x-upstream-authorization"
+			)),
+		);
+		assert_eq!(err.as_reason(), ProxyResponseReason::SubscriptionAuth);
+		assert_eq!(err.http_status(), StatusCode::UNAUTHORIZED);
+		let msg = err.external_message();
+		assert!(msg.contains("subscription"), "got: {msg}");
+		assert!(!msg.contains("secret-token-bytes"), "got: {msg}");
 	}
 }

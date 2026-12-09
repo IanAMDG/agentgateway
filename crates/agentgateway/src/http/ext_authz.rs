@@ -66,24 +66,40 @@ pub mod proto {
 #[derive(Default, ::cel::DynamicType)]
 pub struct ExtAuthzDynamicMetadata(serde_json::Map<String, JsonValue>);
 
-/// Request headers explicitly injected by an [`ExtAuthz`] policy during this request.
+/// Request headers explicitly injected by an [`ExtAuthz`] policy during this request,
+/// storing the exact header value applied by the authorization service.
 #[derive(Clone, Debug, Default)]
-pub struct ExtAuthzInjectedHeaders(std::collections::HashSet<HeaderName>);
+pub struct ExtAuthzInjectedHeaders(HashMap<HeaderName, HeaderValue>);
 
 impl ExtAuthzInjectedHeaders {
+	pub fn get(&self, name: &HeaderName) -> Option<&HeaderValue> {
+		self.0.get(name)
+	}
+
 	pub fn contains(&self, name: &HeaderName) -> bool {
-		self.0.contains(name)
+		self.0.contains_key(name)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn insert_for_test(req: &mut Request, name: HeaderName, value: HeaderValue) {
+		record_injected_header(req, name, value);
 	}
 }
 
-fn record_injected_header(req: &mut Request, name: HeaderName) {
+fn record_injected_header(req: &mut Request, name: HeaderName, value: HeaderValue) {
 	if let Some(existing) = req.extensions_mut().get_mut::<ExtAuthzInjectedHeaders>() {
-		existing.0.insert(name);
+		existing.0.insert(name, value);
 		return;
 	}
-	let mut set = std::collections::HashSet::new();
-	set.insert(name);
-	req.extensions_mut().insert(ExtAuthzInjectedHeaders(set));
+	let mut map = HashMap::new();
+	map.insert(name, value);
+	req.extensions_mut().insert(ExtAuthzInjectedHeaders(map));
+}
+
+fn remove_injected_header(req: &mut Request, name: &HeaderName) {
+	if let Some(existing) = req.extensions_mut().get_mut::<ExtAuthzInjectedHeaders>() {
+		existing.0.remove(name);
+	}
 }
 
 #[apply(schema!)]
@@ -720,6 +736,13 @@ impl ExtAuthz {
 		let Some(cache) = &self.cache else {
 			return;
 		};
+		if contains_pooled_credential_headers(&response) {
+			pol_event!(
+				Severity::Info,
+				"skip inserting {key:?} into cache; response injects pooled credential headers"
+			);
+			return;
+		}
 		let Some(ttl) = self.cache_ttl(req, cache) else {
 			pol_event!(
 				Severity::Warn,
@@ -877,7 +900,7 @@ impl ExtAuthz {
 				if let Some(h) = resp.headers().get(k) {
 					// TODO: today we always insert. We should consider adding a mode to append.
 					req.headers_mut().insert(k.clone(), h.clone());
-					record_injected_header(req, k.clone());
+					record_injected_header(req, k.clone(), h.clone());
 					included_headers.insert(k.clone(), h.clone());
 				}
 			}
@@ -1282,15 +1305,30 @@ impl CachedGrpcPolicyResponse {
 				insert_dynamic_metadata(req, dynamic_metadata);
 				for header_name in headers_to_remove {
 					if !header_name.starts_with(':') && header_name.to_lowercase() != "host" {
-						req.headers_mut().remove(header_name);
+						if let Ok(hn) = HeaderName::from_bytes(header_name.as_bytes()) {
+							req.headers_mut().remove(&hn);
+							remove_injected_header(req, &hn);
+						} else {
+							req.headers_mut().remove(header_name);
+						}
 					}
 				}
-				process_headers(req.into(), headers.clone(), None);
 				for header in headers {
-					if let Some(h) = header.header
-						&& let Ok(hn) = HeaderName::from_bytes(h.key.as_bytes())
-					{
-						record_injected_header(req, hn);
+					let injected = header.header.as_ref().and_then(|h| {
+						let Ok(HeaderOrPseudo::Header(hn)) = HeaderOrPseudo::try_from(h.key.as_str()) else {
+							return None;
+						};
+						if hn == header::HOST {
+							return None;
+						}
+						let hv = envoy_proto_common::decode_header_value(h).ok().flatten()?;
+						let action = envoy_proto_common::resolve_header_mutation_action(&header);
+						let exists = req.headers().contains_key(&hn);
+						action.should_apply(exists).then_some((hn, hv))
+					});
+					envoy_proto_common::apply_header_option(&mut RequestOrResponse::Request(req), &header);
+					if let Some((hn, hv)) = injected {
+						record_injected_header(req, hn, hv);
 					}
 				}
 				apply_query_parameters_to_request(
@@ -1347,8 +1385,8 @@ impl CachedHttpPolicyResponse {
 			} => {
 				for (name, value) in headers {
 					if let Some(name) = name {
-						req.headers_mut().insert(name.clone(), value);
-						record_injected_header(req, name);
+						req.headers_mut().insert(name.clone(), value.clone());
+						record_injected_header(req, name, value);
 					}
 				}
 				if let Some(dynamic_metadata) = dynamic_metadata {
@@ -1403,6 +1441,28 @@ fn unix_epoch_ttl(expires_at: f64) -> Option<Duration> {
 
 fn should_cache_http_direct_response(status: StatusCode) -> bool {
 	matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
+fn is_pooled_credential_header_name(name: &str) -> bool {
+	name.eq_ignore_ascii_case(crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR)
+		|| name.eq_ignore_ascii_case(crate::http::auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR)
+}
+
+fn contains_pooled_credential_headers(response: &CachedPolicyResponse) -> bool {
+	match response {
+		CachedPolicyResponse::Http(CachedHttpPolicyResponse::Allow { headers, .. }) => headers
+			.keys()
+			.any(|name| is_pooled_credential_header_name(name.as_str())),
+		CachedPolicyResponse::Grpc(CachedGrpcPolicyResponse::Allow { headers, .. }) => {
+			headers.iter().any(|opt| {
+				opt
+					.header
+					.as_ref()
+					.is_some_and(|h| is_pooled_credential_header_name(&h.key))
+			})
+		},
+		_ => false,
+	}
 }
 
 fn default_max_request_bytes() -> u32 {
@@ -1483,5 +1543,297 @@ fn process_raw_headers(hm: &mut HeaderMap, headers: Vec<HeaderValueOption>) {
 			continue;
 		};
 		let _ = envoy_proto_common::apply_header_value_option(hm, &hn, &header);
+	}
+}
+
+#[cfg(test)]
+mod trust_marker_tests {
+	use super::proto::header_value_option::HeaderAppendAction;
+	use super::proto::{HeaderValue as ProtoHeaderValue, HeaderValueOption};
+	use super::*;
+	use crate::types::agent::{SimpleBackendReference, SimpleBackendReferenceWithPolicies};
+
+	fn grpc_header_option(key: &str, value: &str, action: HeaderAppendAction) -> HeaderValueOption {
+		HeaderValueOption {
+			header: Some(ProtoHeaderValue {
+				key: key.to_string(),
+				value: value.to_string(),
+				raw_value: Vec::new(),
+			}),
+			append: None,
+			append_action: action as i32,
+		}
+	}
+
+	fn cached_allow_with_headers(headers: Vec<HeaderValueOption>) -> CachedGrpcPolicyResponse {
+		CachedGrpcPolicyResponse::Allow {
+			headers,
+			headers_to_remove: Vec::new(),
+			response_headers: None,
+			query_parameters_to_set: Vec::new(),
+			query_parameters_to_remove: Vec::new(),
+			dynamic_metadata: None,
+		}
+	}
+
+	#[test]
+	fn grpc_add_if_absent_does_not_trust_preexisting_client_header() {
+		let mut req = ::http::Request::builder()
+			.uri("http://example.com/v1/responses")
+			.header("x-gateway-credential-mode", "seat_pool")
+			.header("x-gateway-seat-id", "spoofed-seat")
+			.body(http::Body::empty())
+			.unwrap();
+
+		let resp = cached_allow_with_headers(vec![
+			grpc_header_option(
+				"x-gateway-credential-mode",
+				"seat_passthrough",
+				HeaderAppendAction::AddIfAbsent,
+			),
+			grpc_header_option(
+				"x-gateway-seat-id",
+				"real-seat",
+				HeaderAppendAction::AddIfAbsent,
+			),
+			grpc_header_option(
+				"x-absent-header",
+				"trusted",
+				HeaderAppendAction::AddIfAbsent,
+			),
+		]);
+
+		let _ = resp.apply(&mut req).expect("grpc allow apply");
+
+		assert_eq!(req.headers()["x-gateway-credential-mode"], "seat_pool");
+		assert_eq!(req.headers()["x-gateway-seat-id"], "spoofed-seat");
+		assert_eq!(req.headers()["x-absent-header"], "trusted");
+
+		let injected = req
+			.extensions()
+			.get::<ExtAuthzInjectedHeaders>()
+			.expect("extension recorded for inserted header");
+		assert!(!injected.contains(&HeaderName::from_static("x-gateway-credential-mode")));
+		assert!(!injected.contains(&HeaderName::from_static("x-gateway-seat-id")));
+		assert_eq!(
+			injected.get(&HeaderName::from_static("x-absent-header")),
+			Some(&HeaderValue::from_static("trusted"))
+		);
+	}
+
+	#[test]
+	fn grpc_overwrite_if_exists_skips_missing_and_records_present() {
+		let mut req = ::http::Request::builder()
+			.uri("http://example.com/v1/responses")
+			.header("x-existing", "old")
+			.body(http::Body::empty())
+			.unwrap();
+
+		let resp = cached_allow_with_headers(vec![
+			grpc_header_option(
+				"x-missing",
+				"should-not-insert",
+				HeaderAppendAction::OverwriteIfExists,
+			),
+			grpc_header_option(
+				"x-existing",
+				"allocator-value",
+				HeaderAppendAction::OverwriteIfExists,
+			),
+		]);
+
+		let _ = resp.apply(&mut req).expect("grpc allow apply");
+
+		assert!(req.headers().get("x-missing").is_none());
+		assert_eq!(req.headers()["x-existing"], "allocator-value");
+		let injected = req
+			.extensions()
+			.get::<ExtAuthzInjectedHeaders>()
+			.expect("extension recorded");
+		assert!(!injected.contains(&HeaderName::from_static("x-missing")));
+		assert_eq!(
+			injected.get(&HeaderName::from_static("x-existing")),
+			Some(&HeaderValue::from_static("allocator-value"))
+		);
+	}
+
+	#[test]
+	fn grpc_append_if_exists_or_add_records_allocator_value_over_client_spoof() {
+		let mut req = ::http::Request::builder()
+			.uri("http://example.com/v1/responses")
+			.header("x-custom-mode", "seat_pool")
+			.header("x-upstream-authorization", "Bearer spoofed-client-token")
+			.body(http::Body::empty())
+			.unwrap();
+
+		let resp = cached_allow_with_headers(vec![
+			grpc_header_option(
+				"x-custom-mode",
+				"seat_passthrough",
+				HeaderAppendAction::AppendIfExistsOrAdd,
+			),
+			grpc_header_option(
+				"x-upstream-authorization",
+				"Bearer allocator-token",
+				HeaderAppendAction::AppendIfExistsOrAdd,
+			),
+		]);
+
+		let _ = resp.apply(&mut req).expect("grpc allow apply");
+
+		let injected = req
+			.extensions()
+			.get::<ExtAuthzInjectedHeaders>()
+			.expect("extension recorded");
+		assert_eq!(
+			injected.get(&HeaderName::from_static("x-custom-mode")),
+			Some(&HeaderValue::from_static("seat_passthrough"))
+		);
+		assert_eq!(
+			injected.get(&HeaderName::from_static("x-upstream-authorization")),
+			Some(&HeaderValue::from_static("Bearer allocator-token"))
+		);
+	}
+
+	#[test]
+	fn cached_http_allow_records_exact_name_and_value() {
+		let mut req = ::http::Request::builder()
+			.uri("http://example.com/v1/responses")
+			.body(http::Body::empty())
+			.unwrap();
+
+		let mut headers = HeaderMap::new();
+		headers.insert("x-custom-mode", HeaderValue::from_static("seat_pool"));
+		headers.insert("x-custom-seat", HeaderValue::from_static("seat-9"));
+
+		let _ = CachedHttpPolicyResponse::Allow {
+			headers,
+			dynamic_metadata: None,
+		}
+		.apply(&mut req)
+		.expect("cached http allow apply");
+
+		let injected = req
+			.extensions()
+			.get::<ExtAuthzInjectedHeaders>()
+			.expect("extension recorded");
+		assert_eq!(
+			injected.get(&HeaderName::from_static("x-custom-mode")),
+			Some(&HeaderValue::from_static("seat_pool"))
+		);
+		assert_eq!(
+			injected.get(&HeaderName::from_static("x-custom-seat")),
+			Some(&HeaderValue::from_static("seat-9"))
+		);
+	}
+
+	#[test]
+	fn insert_cache_skips_responses_injecting_pooled_credential_headers() {
+		let cache_cfg = CacheConfig {
+			key: vec![Arc::new(
+				cel::Expression::new_strict("request.path").expect("cel key"),
+			)],
+			ttl: Arc::new(cel::Expression::new_strict("duration('60s')").expect("cel ttl")),
+			max_entries: 16,
+		};
+		let authz = ExtAuthz {
+			target: SimpleBackendReferenceWithPolicies {
+				target: Arc::new(SimpleBackendReference::Invalid),
+				policies: Default::default(),
+			}
+			.into(),
+			failure_mode: FailureMode::default(),
+			include_request_headers: Vec::new(),
+			include_request_body: None,
+			cache: Some(cache_cfg),
+			cache_store: default_cache_store(),
+			protocol: Protocol::Http {
+				path: None,
+				redirect: None,
+				body: None,
+				include_response_headers: Vec::new(),
+				add_request_headers: HashMap::new(),
+				metadata: HashMap::new(),
+			},
+		}
+		.with_configured_cache_store();
+
+		let req_upstream = ::http::Request::builder()
+			.uri("/v1/responses/upstream")
+			.body(http::Body::empty())
+			.unwrap();
+		let (key_upstream, _, _) = authz.lookup_cache(&req_upstream);
+		let mut http_headers = HeaderMap::new();
+		http_headers.insert(
+			"x-upstream-authorization",
+			HeaderValue::from_static("Bearer leased-token"),
+		);
+		authz.insert_cache(
+			key_upstream,
+			&req_upstream,
+			CachedPolicyResponse::Http(CachedHttpPolicyResponse::Allow {
+				headers: http_headers,
+				dynamic_metadata: None,
+			}),
+		);
+		assert!(matches!(
+			authz.lookup_cache(&req_upstream).1,
+			CacheLookup::Miss(CacheMissReason::NoEntry)
+		));
+
+		let req_mode = ::http::Request::builder()
+			.uri("/v1/responses/mode")
+			.body(http::Body::empty())
+			.unwrap();
+		let (key_mode, _, _) = authz.lookup_cache(&req_mode);
+		authz.insert_cache(
+			key_mode,
+			&req_mode,
+			CachedPolicyResponse::Grpc(cached_allow_with_headers(vec![grpc_header_option(
+				"X-Gateway-Credential-Mode",
+				"seat_pool",
+				HeaderAppendAction::OverwriteIfExistsOrAdd,
+			)])),
+		);
+		assert!(matches!(
+			authz.lookup_cache(&req_mode).1,
+			CacheLookup::Miss(CacheMissReason::NoEntry)
+		));
+
+		let req_grpc_upstream = ::http::Request::builder()
+			.uri("/v1/responses/grpc-upstream")
+			.body(http::Body::empty())
+			.unwrap();
+		let (key_grpc_upstream, _, _) = authz.lookup_cache(&req_grpc_upstream);
+		authz.insert_cache(
+			key_grpc_upstream,
+			&req_grpc_upstream,
+			CachedPolicyResponse::Grpc(cached_allow_with_headers(vec![grpc_header_option(
+				"x-upstream-authorization",
+				"Bearer grpc-leased",
+				HeaderAppendAction::OverwriteIfExistsOrAdd,
+			)])),
+		);
+		assert!(matches!(
+			authz.lookup_cache(&req_grpc_upstream).1,
+			CacheLookup::Miss(CacheMissReason::NoEntry)
+		));
+
+		let req_safe = ::http::Request::builder()
+			.uri("/v1/responses/safe")
+			.body(http::Body::empty())
+			.unwrap();
+		let (key_safe, _, _) = authz.lookup_cache(&req_safe);
+		let mut safe_headers = HeaderMap::new();
+		safe_headers.insert("x-tenant-id", HeaderValue::from_static("tenant-1"));
+		authz.insert_cache(
+			key_safe,
+			&req_safe,
+			CachedPolicyResponse::Http(CachedHttpPolicyResponse::Allow {
+				headers: safe_headers,
+				dynamic_metadata: None,
+			}),
+		);
+		assert_eq!(authz.lookup_cache(&req_safe).1, CacheLookup::Hit);
 	}
 }

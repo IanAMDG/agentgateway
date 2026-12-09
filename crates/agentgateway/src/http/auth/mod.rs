@@ -27,6 +27,7 @@ pub use secrecy::{ExposeSecret, SecretString};
 pub use subscription::{
 	AppliedCredentialMode, DEFAULT_CREDENTIAL_MODE_HEADER_STR, DEFAULT_GATEWAY_KEY_HEADER_STR,
 	DEFAULT_SEAT_ID_HEADER_STR, DEFAULT_UPSTREAM_AUTH_HEADER_STR, SubscriptionPassthroughAuth,
+	is_pool_exhausted,
 };
 
 use crate::http::Request;
