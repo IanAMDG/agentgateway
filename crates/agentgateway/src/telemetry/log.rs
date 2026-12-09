@@ -879,6 +879,17 @@ impl DropOnLog {
 		cel_exec: &CelLoggingExecutor<'_>,
 		health_policy: &Option<health::Policy>,
 	) -> bool {
+		if log.credential_mode != llm::CredentialBillingMode::VaultedApiKey
+			&& matches!(
+				status,
+				Some(
+					crate::http::StatusCode::TOO_MANY_REQUESTS
+						| crate::http::StatusCode::UNAUTHORIZED
+						| crate::http::StatusCode::FORBIDDEN
+				)
+			) {
+			return false;
+		}
 		let default_unhealthy = Self::default_unhealthy_for_status(log, status);
 		let Some(policy) = health_policy else {
 			return default_unhealthy;
@@ -1229,6 +1240,9 @@ impl RequestLog {
 			response_snapshot: None,
 			source_context: None,
 			response_bytes: 0,
+			credential_mode: llm::CredentialBillingMode::VaultedApiKey,
+			seat_id: None,
+			spilled_over: false,
 		}
 	}
 
@@ -1488,6 +1502,9 @@ pub struct RequestLog {
 	pub source_context: Option<cel::SourceContext>,
 
 	pub response_bytes: u64,
+	pub credential_mode: llm::CredentialBillingMode,
+	pub seat_id: Option<Strng>,
+	pub spilled_over: bool,
 }
 
 fn request_log_level(error: Option<&str>) -> &'static str {
@@ -1646,6 +1663,11 @@ impl Drop for DropOnLog {
 				.map(|llm_info| LLMContext::from_llm_info(llm_info, Some(log.model_catalog.as_ref())));
 			if let Some(llm_response) = llm_response.as_mut() {
 				llm_response.set_token_timing(log.start.as_instant(), end_time.as_instant());
+				if log.credential_mode != llm::CredentialBillingMode::VaultedApiKey || log.spilled_over {
+					llm_response.credential_mode = Some(log.credential_mode);
+				}
+				llm_response.seat_id = log.seat_id.clone();
+				llm_response.spilled_over = log.spilled_over;
 			}
 			if let Some(llm_response) = llm_response.as_ref() {
 				for budgets in std::mem::take(&mut log.budgets) {

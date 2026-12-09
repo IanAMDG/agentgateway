@@ -152,6 +152,9 @@ fn build_test_request() -> crate::http::Request {
 		cost_rates: None,
 		cost_status: None,
 		model: None,
+		credential_mode: None,
+		seat_id: None,
+		spilled_over: false,
 	};
 	req.extensions_mut().insert(llm);
 

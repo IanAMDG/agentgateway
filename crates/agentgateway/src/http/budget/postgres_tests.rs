@@ -314,6 +314,7 @@ async fn initialization_prunes_expired_rows_and_preloads_live_ones() {
 		window: Some(BudgetWindow {
 			rolling: Duration::from_secs(60 * 60),
 		}),
+		billing_mode: BudgetBillingMode::default(),
 		on_budget_exceeded: BudgetExceededAction::Block,
 	};
 	let now = Utc::now();

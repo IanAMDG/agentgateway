@@ -27,6 +27,45 @@ pub struct ResponseResource {
 	pub usage: Option<RealtimeResponseUsage>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ResponsesWsTerminalEvent {
+	#[serde(rename = "type")]
+	event_type: String,
+	response: ResponsesWsResponse,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesWsResponse {
+	id: Option<String>,
+	model: Option<String>,
+	usage: Option<ResponsesWsUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesWsUsage {
+	input_tokens: Option<u64>,
+	output_tokens: Option<u64>,
+	total_tokens: Option<u64>,
+	input_tokens_details: Option<ResponsesWsInputDetails>,
+	output_tokens_details: Option<ResponsesWsOutputDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesWsInputDetails {
+	cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponsesWsOutputDetails {
+	reasoning_tokens: Option<u64>,
+}
+
+fn accumulate_tokens(dst: &mut Option<u64>, add: Option<u64>) {
+	if let Some(v) = add {
+		*dst = Some(dst.unwrap_or(0).saturating_add(v));
+	}
+}
+
 struct Parser<IO> {
 	inner: IO,
 	frames: Option<WsFrameAccumulator>,
@@ -38,6 +77,48 @@ impl<IO> Parser<IO> {
 		let Ok(data) = str::from_utf8(&data) else {
 			return;
 		};
+		if data.contains("response.completed")
+			|| data.contains("response.incomplete")
+			|| data.contains("response.failed")
+		{
+			let Ok(typed) = serde_json::from_str::<ResponsesWsTerminalEvent>(data) else {
+				return;
+			};
+			if !matches!(
+				typed.event_type.as_str(),
+				"response.completed" | "response.incomplete" | "response.failed"
+			) {
+				return;
+			}
+			self.log.non_atomic_mutate(|r| {
+				if let Some(id) = typed.response.id.as_deref().filter(|s| !s.is_empty()) {
+					r.response.response_id = Some(crate::strng::new(id));
+				}
+				if let Some(model) = typed.response.model.as_deref().filter(|s| !s.is_empty()) {
+					r.response.provider_model = Some(crate::strng::new(model));
+				}
+				if let Some(usage) = typed.response.usage.as_ref() {
+					accumulate_tokens(&mut r.response.input_tokens, usage.input_tokens);
+					accumulate_tokens(&mut r.response.output_tokens, usage.output_tokens);
+					accumulate_tokens(&mut r.response.total_tokens, usage.total_tokens);
+					accumulate_tokens(
+						&mut r.response.cached_input_tokens,
+						usage
+							.input_tokens_details
+							.as_ref()
+							.and_then(|d| d.cached_tokens),
+					);
+					accumulate_tokens(
+						&mut r.response.reasoning_tokens,
+						usage
+							.output_tokens_details
+							.as_ref()
+							.and_then(|d| d.reasoning_tokens),
+					);
+				}
+			});
+			return;
+		}
 		if data.contains("response.done") {
 			let Ok(typed) = serde_json::from_str::<ResponseDoneEvent>(data) else {
 				return;
@@ -647,5 +728,74 @@ mod tests {
 		});
 		frames.push(&header);
 		assert!(frames.drain_frames().is_err());
+	}
+
+	#[tokio::test]
+	async fn responses_ws_accumulates_multiturn_usage() {
+		let (mut server_io, client_io) = tokio::io::duplex(8192);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			crate::llm::LLMRequest {
+				input_format: crate::llm::InputFormat::Responses,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-5-codex"),
+				streaming: true,
+				provider: crate::strng::literal!("codex"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let turn1 = serde_json::json!({
+			"type": "response.completed",
+			"response": {
+				"id": "resp_1",
+				"model": "gpt-5-codex",
+				"usage": {
+					"input_tokens": 100,
+					"input_tokens_details": { "cached_tokens": 20 },
+					"output_tokens": 40,
+					"output_tokens_details": { "reasoning_tokens": 10 },
+					"total_tokens": 140
+				}
+			}
+		});
+		let turn2 = serde_json::json!({
+			"type": "response.incomplete",
+			"response": {
+				"id": "resp_2",
+				"model": "gpt-5-codex",
+				"usage": {
+					"input_tokens": 250,
+					"input_tokens_details": { "cached_tokens": 50 },
+					"output_tokens": 60,
+					"output_tokens_details": { "reasoning_tokens": 15 },
+					"total_tokens": 310
+				}
+			}
+		});
+
+		server_io
+			.write_all(&encode_ws_text_frame(turn1.to_string().as_bytes()))
+			.await
+			.unwrap();
+		server_io
+			.write_all(&encode_ws_text_frame(turn2.to_string().as_bytes()))
+			.await
+			.unwrap();
+		drop(server_io);
+
+		let mut wrapped = parser(client_io, log.clone(), 64 * 1024).await;
+		let mut drained = Vec::new();
+		wrapped.read_to_end(&mut drained).await.unwrap();
+
+		let info = log.take().expect("LLMInfo recorded");
+		assert_eq!(info.response.response_id.as_deref(), Some("resp_2"));
+		assert_eq!(info.response.provider_model.as_deref(), Some("gpt-5-codex"));
+		assert_eq!(info.response.input_tokens, Some(350));
+		assert_eq!(info.response.cached_input_tokens, Some(70));
+		assert_eq!(info.response.output_tokens, Some(100));
+		assert_eq!(info.response.reasoning_tokens, Some(25));
+		assert_eq!(info.response.total_tokens, Some(450));
 	}
 }

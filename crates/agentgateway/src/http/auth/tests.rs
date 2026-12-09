@@ -1898,3 +1898,117 @@ fn test_jwt_sign_rejects_unknown_field() {
 		"unknown fields in jwtSign config must be rejected"
 	);
 }
+
+fn test_backend_info(inputs: Arc<crate::ProxyInputs>) -> BackendInfo {
+	BackendInfo {
+		call_target: Target::Address("0.0.0.0:80".parse().unwrap()),
+		target: BackendTarget::Backend {
+			name: Default::default(),
+			namespace: Default::default(),
+			section: None,
+			kind: None,
+		},
+		inputs,
+	}
+}
+
+#[tokio::test]
+async fn subscription_passthrough_missing_credential_fails_closed_401() {
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let info = test_backend_info(t.inputs());
+	let auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::default()));
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	let err = apply_backend_auth(&info, &auth, &mut req)
+		.await
+		.expect_err("missing credential must fail closed");
+	assert_eq!(
+		err.into_response_with_grpc(false).status(),
+		http::StatusCode::UNAUTHORIZED
+	);
+}
+
+#[tokio::test]
+async fn subscription_passthrough_required_prefix_strips_gateway_headers_and_tags_mode() {
+	let t = setup_proxy_test("{}").expect("setup proxy inputs");
+	let info = test_backend_info(t.inputs());
+	let auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+		SubscriptionPassthroughAuth {
+			required_prefix: Some("sk-ant-oat".to_string()),
+			passthrough_headers: vec![http::HeaderName::from_static("chatgpt-account-id")],
+			..Default::default()
+		},
+	)));
+
+	// Rejects non-OAuth prefix
+	let mut bad_req = crate::http::Request::new(crate::http::Body::empty());
+	bad_req.headers_mut().insert(
+		http::HeaderName::from_static("x-upstream-authorization"),
+		http::HeaderValue::from_static("Bearer sk-ant-api03-secret"),
+	);
+	let err = apply_backend_auth(&info, &auth, &mut bad_req)
+		.await
+		.expect_err("wrong token prefix must be rejected");
+	assert_eq!(
+		err.into_response_with_grpc(false).status(),
+		http::StatusCode::UNAUTHORIZED
+	);
+
+	// Accepts valid prefix, strips x-gateway-key & x-upstream-authorization, preserves companion header,
+	// ignores client-spoofed x-gateway-credential-mode when not in ExtAuthzInjectedHeaders.
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		http::HeaderName::from_static("x-upstream-authorization"),
+		http::HeaderValue::from_static("sk-ant-oat01-valid-token"),
+	);
+	req.headers_mut().insert(
+		http::HeaderName::from_static("x-gateway-key"),
+		http::HeaderValue::from_static("gw-secret"),
+	);
+	req.headers_mut().insert(
+		http::HeaderName::from_static("chatgpt-account-id"),
+		http::HeaderValue::from_static("acct-123"),
+	);
+	req.headers_mut().insert(
+		http::HeaderName::from_static(DEFAULT_CREDENTIAL_MODE_HEADER_STR),
+		http::HeaderValue::from_static("seat_pool"),
+	);
+	req.headers_mut().insert(
+		http::HeaderName::from_static(DEFAULT_SEAT_ID_HEADER_STR),
+		http::HeaderValue::from_static("spoofed-seat"),
+	);
+
+	apply_backend_auth(&info, &auth, &mut req)
+		.await
+		.expect("valid subscription token must apply");
+
+	assert_eq!(
+		req
+			.headers()
+			.get(http::header::AUTHORIZATION)
+			.and_then(|v| v.to_str().ok()),
+		Some("Bearer sk-ant-oat01-valid-token")
+	);
+	assert!(req.headers().get("x-upstream-authorization").is_none());
+	assert!(req.headers().get("x-gateway-key").is_none());
+	assert!(
+		req
+			.headers()
+			.get(DEFAULT_CREDENTIAL_MODE_HEADER_STR)
+			.is_none()
+	);
+	assert!(req.headers().get(DEFAULT_SEAT_ID_HEADER_STR).is_none());
+	assert_eq!(
+		req
+			.headers()
+			.get("chatgpt-account-id")
+			.and_then(|v| v.to_str().ok()),
+		Some("acct-123")
+	);
+	assert_eq!(
+		req.extensions().get::<AppliedCredentialMode>(),
+		Some(&AppliedCredentialMode {
+			mode: CredentialBillingMode::SeatPassthrough,
+			seat_id: None,
+		})
+	);
+}

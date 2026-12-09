@@ -5,11 +5,12 @@ pub mod gcp;
 pub(crate) mod jws;
 pub mod jwt_sign;
 pub mod oauth;
-
+pub mod subscription;
 use std::borrow::Cow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ::http::HeaderValue;
+pub use agent_llm::CredentialBillingMode;
 use anyhow::Context;
 pub use aws::{AwsAssumeRole, AwsAuth};
 pub use azure::AzureAuth;
@@ -22,7 +23,11 @@ pub use oauth::{
 	CrossAppAccessAuth, OAuthClientAuth, OAuthClientAuthMethod, OAuthGrantType,
 	OAuthTokenExchangeAuth, PrivateKeyJwt,
 };
-use secrecy::{ExposeSecret, SecretString};
+pub use secrecy::{ExposeSecret, SecretString};
+pub use subscription::{
+	AppliedCredentialMode, DEFAULT_CREDENTIAL_MODE_HEADER_STR, DEFAULT_GATEWAY_KEY_HEADER_STR,
+	DEFAULT_SEAT_ID_HEADER_STR, DEFAULT_UPSTREAM_AUTH_HEADER_STR, SubscriptionPassthroughAuth,
+};
 
 use crate::http::Request;
 use crate::http::jwt::Claims;
@@ -105,6 +110,9 @@ pub enum BackendAuthKind {
 	/// Use Cross App Access (Identity Assertion / ID-JAG) to obtain a backend access token.
 	#[serde(rename = "crossAppAccess")]
 	CrossAppAccess(Box<CrossAppAccessAuth>),
+	/// Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.
+	#[serde(rename = "subscriptionPassthrough")]
+	SubscriptionPassthrough(Box<SubscriptionPassthroughAuth>),
 	/// Configuration that could not be loaded. Requests using it are rejected.
 	Invalid {
 		/// The configured auth kind, such as `oauthTokenExchange`.
@@ -129,6 +137,8 @@ pub enum BackendAuthError {
 	Local(anyhow::Error),
 	#[error(transparent)]
 	CredentialProvider(anyhow::Error),
+	#[error(transparent)]
+	SubscriptionCredential(anyhow::Error),
 }
 
 impl BackendAuthError {
@@ -138,6 +148,10 @@ impl BackendAuthError {
 
 	fn credential_provider(error: impl Into<anyhow::Error>) -> Self {
 		Self::CredentialProvider(error.into())
+	}
+
+	pub(crate) fn subscription_credential(error: impl Into<anyhow::Error>) -> Self {
+		Self::SubscriptionCredential(error.into())
 	}
 }
 
@@ -409,6 +423,9 @@ async fn apply_backend_auth_kind(
 			req
 				.extensions_mut()
 				.insert(AppliedBackendAuthLocation { explicit });
+		},
+		BackendAuthKind::SubscriptionPassthrough(cfg) => {
+			subscription::apply_subscription_passthrough(cfg, req)?;
 		},
 		BackendAuthKind::Invalid { kind, .. } => {
 			return Err(

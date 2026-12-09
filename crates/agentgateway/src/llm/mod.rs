@@ -8,11 +8,11 @@ use agent_core::prelude::Strng;
 use agent_core::strng;
 pub use agent_llm::tokenizer::{num_tokens, preload_tokenizers};
 pub use agent_llm::{
-	AIError, CacheTokenConvention, ChatFormat, ContentScope, DetectedOperation, InputFormat, LLMInfo,
-	LLMRequest, LLMRequestParams, LLMResponse, LogContentFields, PromptCachingConfig, Provider,
-	ProviderState, RequestText, RequestType, ResponseText, ResponseType, RouteType,
-	SimpleChatCompletionMessage, TokenGapSummary, anthropic, conversion, copilot, custom, gemini,
-	logged_response_parsing, openai, types,
+	AIError, CacheTokenConvention, ChatFormat, ContentScope, CredentialBillingMode,
+	DetectedOperation, InputFormat, LLMInfo, LLMRequest, LLMRequestParams, LLMResponse,
+	LogContentFields, PromptCachingConfig, Provider, ProviderState, RequestText, RequestType,
+	ResponseText, ResponseType, RouteType, SimpleChatCompletionMessage, TokenGapSummary, anthropic,
+	codex, conversion, copilot, custom, gemini, logged_response_parsing, openai, types,
 };
 use axum_extra::headers::authorization::Bearer;
 use headers::{ContentEncoding, HeaderMapExt};
@@ -91,7 +91,19 @@ impl AIBackend {
 		affinity_key: Option<u64>,
 		availability: impl Fn(&NamedAIProvider) -> Option<f64>,
 	) -> Option<(Arc<NamedAIProvider>, ActiveHandle)> {
+		self.select_provider_excluding(affinity_key, &[], availability)
+	}
+
+	pub fn select_provider_excluding(
+		&self,
+		affinity_key: Option<u64>,
+		excluded: &[Strng],
+		availability: impl Fn(&NamedAIProvider) -> Option<f64>,
+	) -> Option<(Arc<NamedAIProvider>, ActiveHandle)> {
 		let (provider, info, ()) = self.providers.select(affinity_key, |e, last_resort| {
+			if excluded.iter().any(|name| name == &e.endpoint.name) {
+				return None;
+			}
 			let availability = availability(&e.endpoint).or(last_resort.then_some(1.0))?;
 			Some((e.info.score() * availability, ()))
 		})?;
@@ -122,6 +134,7 @@ pub struct NamedAIProvider {
 #[apply(schema!)]
 pub enum AIProvider {
 	OpenAI(openai::Provider),
+	Codex(codex::Provider),
 	Gemini(gemini::Provider),
 	Vertex(vertex::Provider),
 	Anthropic(anthropic::Provider),
@@ -1018,6 +1031,7 @@ impl AIProvider {
 	pub fn provider(&self) -> Strng {
 		match self {
 			AIProvider::OpenAI(_p) => openai::Provider::NAME,
+			AIProvider::Codex(_p) => codex::Provider::NAME,
 			AIProvider::Anthropic(_p) => anthropic::Provider::NAME,
 			AIProvider::Gemini(_p) => gemini::Provider::NAME,
 			AIProvider::Vertex(_p) => vertex::Provider::NAME,
@@ -1033,6 +1047,7 @@ impl AIProvider {
 	fn default_base_path(&self) -> Option<&'static str> {
 		match self {
 			AIProvider::OpenAI(_) | AIProvider::Copilot(_) => Some(openai::DEFAULT_BASE_PATH),
+			AIProvider::Codex(_) => Some(codex::DEFAULT_BASE_PATH),
 			AIProvider::Anthropic(_) => Some(anthropic::DEFAULT_BASE_PATH),
 			_ => None,
 		}
@@ -1042,6 +1057,7 @@ impl AIProvider {
 	pub fn override_model(&self) -> Option<Strng> {
 		match self {
 			AIProvider::OpenAI(p) => p.model_override.clone(),
+			AIProvider::Codex(p) => p.model_override.clone(),
 			AIProvider::Anthropic(p) => p.model_override.clone(),
 			AIProvider::Gemini(p) => p.model_override.clone(),
 			AIProvider::Vertex(p) => p.model_override.clone(),
@@ -1063,6 +1079,7 @@ impl AIProvider {
 				Rerank,
 				Decisions,
 			],
+			AIProvider::Codex(_) => vec![Responses],
 			AIProvider::Copilot(_) => {
 				if copilot::Provider::is_anthropic_model(request_model) {
 					vec![Messages]
@@ -1116,6 +1133,8 @@ impl AIProvider {
 			AIProvider::OpenAI(_) => {
 				vec![ChatFormat::OpenAIResponses, ChatFormat::OpenAICompletions]
 			},
+
+			AIProvider::Codex(_) => codex::Provider::supported_formats_for_model(),
 
 			AIProvider::Copilot(_) => {
 				copilot::Provider::supported_formats_for_model(request_model, catalog)
@@ -1244,7 +1263,10 @@ impl AIProvider {
 			..Default::default()
 		};
 		Some(match self {
-			AIProvider::OpenAI(_) | AIProvider::Gemini(_) | AIProvider::Anthropic(_) => btls,
+			AIProvider::OpenAI(_)
+			| AIProvider::Codex(_)
+			| AIProvider::Gemini(_)
+			| AIProvider::Anthropic(_) => btls,
 			AIProvider::Copilot(_) => BackendPolicies {
 				backend_auth: Some(BackendAuth::new(BackendAuthKind::Copilot)),
 				..btls
@@ -1283,6 +1305,7 @@ impl AIProvider {
 	pub fn default_connector_target(&self, route_type: RouteType) -> Option<Target> {
 		Some(match self {
 			AIProvider::OpenAI(_) => Target::Hostname(openai::DEFAULT_HOST, 443),
+			AIProvider::Codex(_) => Target::Hostname(codex::DEFAULT_HOST, 443),
 			AIProvider::Copilot(_) => Target::Hostname(copilot::DEFAULT_HOST, 443),
 			AIProvider::Gemini(_) => Target::Hostname(gemini::DEFAULT_HOST, 443),
 			AIProvider::Anthropic(_) => Target::Hostname(anthropic::DEFAULT_HOST, 443),
@@ -1465,6 +1488,20 @@ impl AIProvider {
 				})?;
 				Ok(())
 			}),
+			AIProvider::Codex(_) => http::modify_req(req, |req| {
+				http::modify_uri(req, |uri| {
+					let path = format!(
+						"{}{}",
+						path_prefix.map_or(codex::DEFAULT_BASE_PATH, |prefix| {
+							prefix.trim_end_matches('/')
+						}),
+						codex::path_suffix(route_type)
+					);
+					Self::set_path_and_query(uri, &path)?;
+					Ok(())
+				})?;
+				Ok(())
+			}),
 			AIProvider::Copilot(_) => http::modify_req(req, |req| {
 				http::modify_uri(req, |uri| {
 					let path = format!(
@@ -1624,6 +1661,7 @@ impl AIProvider {
 	) -> anyhow::Result<()> {
 		let authority = match self {
 			AIProvider::OpenAI(_) => Authority::from_static(openai::DEFAULT_HOST_STR),
+			AIProvider::Codex(_) => Authority::from_static(codex::DEFAULT_HOST_STR),
 			AIProvider::Copilot(_) => Authority::from_static(copilot::DEFAULT_HOST_STR),
 			AIProvider::Anthropic(_) => Authority::from_static(anthropic::DEFAULT_HOST_STR),
 			AIProvider::Gemini(_) => Authority::from_static(gemini::DEFAULT_HOST_STR),
@@ -1663,6 +1701,10 @@ impl AIProvider {
 		bedrock_endpoint: Option<bedrock::BedrockEndpoint>,
 	) -> anyhow::Result<()> {
 		match self {
+			AIProvider::Codex(p) => {
+				codex::Provider::set_required_headers(req.headers_mut(), p.account_id_override.as_deref());
+				Ok(())
+			},
 			AIProvider::Copilot(_) => {
 				copilot::Provider::set_required_headers(req.headers_mut());
 				Ok(())
@@ -1872,6 +1914,7 @@ impl AIProvider {
 		if matches!(
 			self,
 			AIProvider::OpenAI(_)
+				| AIProvider::Codex(_)
 				| AIProvider::Copilot(_)
 				| AIProvider::Azure(_)
 				| AIProvider::Bedrock(_)
@@ -2435,6 +2478,7 @@ impl AIProvider {
 		match self {
 			AIProvider::Custom(_)
 			| AIProvider::OpenAI(_)
+			| AIProvider::Codex(_)
 			| AIProvider::Azure(_)
 			| AIProvider::Gemini(_)
 			| AIProvider::Anthropic(_) => serde_json::to_vec(req).map_err(AIError::RequestMarshal),
@@ -2452,6 +2496,7 @@ impl AIProvider {
 		match self {
 			AIProvider::Custom(_)
 			| AIProvider::OpenAI(_)
+			| AIProvider::Codex(_)
 			| AIProvider::Copilot(_)
 			| AIProvider::Azure(_)
 			| AIProvider::Gemini(_)
@@ -3642,7 +3687,10 @@ impl AIProvider {
 		match (self, req.input_format) {
 			(AIProvider::Custom(_), InputFormat::Embeddings) => Ok(bytes.clone()),
 			(
-				AIProvider::OpenAI(_) | AIProvider::Copilot(_) | AIProvider::Azure(_),
+				AIProvider::OpenAI(_)
+				| AIProvider::Codex(_)
+				| AIProvider::Copilot(_)
+				| AIProvider::Azure(_),
 				InputFormat::Embeddings,
 			) => {
 				// Passthrough; nothing needed
@@ -3677,7 +3725,10 @@ impl AIProvider {
 			},
 			(AIProvider::Custom(_), InputFormat::Rerank) => Ok(bytes.clone()),
 			(
-				AIProvider::OpenAI(_) | AIProvider::Copilot(_) | AIProvider::Azure(_),
+				AIProvider::OpenAI(_)
+				| AIProvider::Codex(_)
+				| AIProvider::Copilot(_)
+				| AIProvider::Azure(_),
 				InputFormat::Rerank,
 			) => Ok(bytes.clone()),
 			(AIProvider::Bedrock(_), InputFormat::Rerank) => {

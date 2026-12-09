@@ -468,6 +468,12 @@ async fn apply_backend_policies(
 		.apply("backend authorization", &client, log, req, rp.headers())
 		.await?;
 
+	// Strip untrusted client-supplied internal seat-pooling headers before ext_authz runs.
+	req
+		.headers_mut()
+		.remove(auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR);
+	req.headers_mut().remove(auth::DEFAULT_SEAT_ID_HEADER_STR);
+
 	// Ext auth has no response-side
 	let _ = ext_authz
 		.apply("backend ext authz", &client, log, req, rp.headers())
@@ -475,6 +481,16 @@ async fn apply_backend_policies(
 
 	if let Some(auth) = backend_auth {
 		auth::apply_backend_auth(&backend_info, auth, req).await?;
+		if let Some(applied) = req
+			.extensions()
+			.get::<auth::AppliedCredentialMode>()
+			.cloned()
+		{
+			log.add(|l| {
+				l.credential_mode = applied.mode;
+				l.seat_id = applied.seat_id;
+			});
+		}
 		dtrace::snapshot!(Request, "backend auth", &req);
 	}
 	rp.backend_transformation = transformation
@@ -566,6 +582,12 @@ async fn apply_gateway_policies(
 		.budget
 		.apply_without_response("gateway budget", c, l, req, response_policies.headers())
 		.await?;
+
+	// Strip untrusted client-supplied internal seat-pooling headers before gateway ext_authz runs.
+	req
+		.headers_mut()
+		.remove(auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR);
+	req.headers_mut().remove(auth::DEFAULT_SEAT_ID_HEADER_STR);
 
 	policies
 		.ext_authz
@@ -1227,6 +1249,8 @@ impl HTTPProxy {
 			Err(body)
 		};
 		let mut substrate_state = None;
+		let mut attempted_providers = Vec::new();
+		let mut prev_attempt_was_seat = false;
 		let mut next = match body {
 			Ok(retry) => Some(retry),
 			Err(body) => {
@@ -1244,6 +1268,8 @@ impl HTTPProxy {
 						response_policies,
 						req,
 						&mut substrate_state,
+						&mut attempted_providers,
+						prev_attempt_was_seat,
 					)
 					.await
 					// attempt_upstream always snapshots
@@ -1301,10 +1327,13 @@ impl HTTPProxy {
 					response_policies,
 					req,
 					&mut substrate_state,
+					&mut attempted_providers,
+					prev_attempt_was_seat,
 				)
 				.await
 				// attempt_upstream always snapshots
 				.explicitly_skip_snapshot();
+			let this_attempt_was_seat = log.credential_mode != llm::CredentialBillingMode::VaultedApiKey;
 			let stale_assignment = is_stale_assignment(&res);
 			if stale_assignment && let Some(state) = substrate_state.as_mut() {
 				// Clear the request-local assignment and evict the same generation from the shared cache.
@@ -1336,6 +1365,7 @@ impl HTTPProxy {
 				res.is_err(),
 				res.as_ref().map(|r| r.status())
 			);
+			prev_attempt_was_seat |= this_attempt_was_seat;
 			finalize_attempt_for_retry(log, &mut res);
 			last_res = Some(res);
 			if let Some(bo) = retry_backoff {
@@ -1629,6 +1659,8 @@ impl HTTPProxy {
 		response_policies: &mut ResponsePolicies,
 		mut req: Request,
 		substrate_state: &mut Option<http::substrate::SubstrateRequestState>,
+		attempted_providers: &mut Vec<Strng>,
+		prev_attempt_was_seat: bool,
 	) -> Result<Response, ProxyError> {
 		if let Some(backend_timeout) = response_policies
 			.timeout
@@ -1656,6 +1688,8 @@ impl HTTPProxy {
 			Some(log),
 			response_policies,
 			substrate_state,
+			attempted_providers,
+			prev_attempt_was_seat,
 		)
 		.assert_size::<{ MAKE_BACKEND_CALL_FUTURE_SIZE }>();
 
@@ -1786,12 +1820,16 @@ async fn handle_upgrade(
 		let mut server = TokioIo::new(response_upgraded);
 		if let Some(log) = log.as_ref()
 			&& let Some(llm_req) = log.llm_request.as_ref()
-			&& llm_req.input_format == InputFormat::Realtime
-		{
+			&& matches!(
+				llm_req.input_format,
+				InputFormat::Realtime | InputFormat::Responses
+			) {
 			let llm = log.llm_response.clone();
 			let llm_info = LLMInfo::new(llm_req.clone(), LLMResponse::default());
 			llm.store(Some(llm_info));
-			if let Some(guard_context) = realtime_guard_context {
+			if llm_req.input_format == InputFormat::Realtime
+				&& let Some(guard_context) = realtime_guard_context
+			{
 				parse::websocket::guarded_realtime_proxy(
 					TokioIo::new(req),
 					server,
@@ -2365,6 +2403,23 @@ fn resolve_tunnel_backend_call(
 	TCPProxy::build_backend_call(&mut None, None, inputs, &backend.backend, policies, None)
 }
 
+fn check_request_budgets(
+	log: &Option<&mut RequestLog>,
+	mode: llm::CredentialBillingMode,
+) -> Result<(), ProxyError> {
+	if let Some(log) = log.as_deref() {
+		for budget in &log.budgets {
+			if let Some(exceeded) = budget
+				.check_for_mode(mode)
+				.map_err(ProxyError::Processing)?
+			{
+				return Err(ProxyError::BudgetExceeded(exceeded));
+			}
+		}
+	}
+	Ok(())
+}
+
 fn configure_tunnel_backend_call(
 	inputs: &ProxyInputs,
 	req: &mut Request,
@@ -2678,7 +2733,14 @@ async fn make_backend_call(
 	mut log: Option<&mut RequestLog>,
 	response_policies: &mut ResponsePolicies,
 	substrate_state: &mut Option<http::substrate::SubstrateRequestState>,
+	attempted_providers: &mut Vec<Strng>,
+	prev_attempt_was_seat: bool,
 ) -> Result<Response, ProxyError> {
+	log.add(|l| {
+		l.credential_mode = llm::CredentialBillingMode::VaultedApiKey;
+		l.seat_id = None;
+		l.spilled_over = false;
+	});
 	let callout = req.extensions_mut().remove::<Callout>().is_some();
 	let resolved_backend;
 	let mut model_route_type = None;
@@ -2790,15 +2852,18 @@ async fn make_backend_call(
 			// and is unavailable when all of them are evicted.
 			let (provider, handle) = {
 				let discovery = inputs.stores.read_discovery();
-				ai.select_provider(affinity_key, |p| match &p.provider_backend {
+				let avail = |p: &llm::NamedAIProvider| match &p.provider_backend {
 					Some(SimpleBackendReference::Service { name, .. }) => discovery
 						.services
 						.get_by_namespaced_host(name)
 						.and_then(|svc| svc.endpoints.mean_health()),
 					_ => Some(1.0),
-				})
+				};
+				ai.select_provider_excluding(affinity_key, attempted_providers, avail)
+					.or_else(|| ai.select_provider(affinity_key, avail))
 			}
 			.ok_or(ProxyError::NoHealthyEndpoints)?;
+			attempted_providers.push(provider.name.clone());
 			if provider.provider_backend.is_some() {
 				log.add(move |l| l.delegated_provider_request_handle = Some(handle));
 			} else {
@@ -2981,6 +3046,7 @@ async fn make_backend_call(
 			let inputs = inputs.clone();
 			let backend = backend.clone();
 			set_backend_cel_context(&mut req, log.as_ref(), None);
+			check_request_budgets(&log, llm::CredentialBillingMode::VaultedApiKey)?;
 			let name = name.clone();
 			let Some(log) = log else {
 				return Err(ProxyError::ProcessingString(
@@ -3027,6 +3093,28 @@ async fn make_backend_call(
 	);
 	// Apply auth before LLM request setup, so the providers can assume auth is in standardized header
 	// Apply auth as early as possible so any ext_proc or transformations won't be repeated on retries in case it fails.
+	let is_subscription_auth = matches!(
+		backend_call
+			.backend_policies
+			.backend_auth
+			.as_ref()
+			.and_then(|a| a.kind.as_ref()),
+		Some(auth::BackendAuthKind::SubscriptionPassthrough(_))
+	);
+	if prev_attempt_was_seat && !is_subscription_auth {
+		for h in [
+			::http::header::AUTHORIZATION.as_str(),
+			"x-api-key",
+			"x-gateway-key",
+			"x-upstream-authorization",
+			llm::codex::ACCOUNT_ID_HEADER_STR,
+			auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			auth::DEFAULT_SEAT_ID_HEADER_STR,
+		] {
+			req.headers_mut().remove(h);
+		}
+		log.add(|l| l.spilled_over = true);
+	}
 	let backend_info = auth::BackendInfo {
 		target: backend.target(),
 		call_target: backend_call.target.clone(),
@@ -3041,6 +3129,12 @@ async fn make_backend_call(
 		response_policies,
 	)
 	.await?;
+	let resolved_credential_mode = log
+		.as_deref()
+		.map_or(llm::CredentialBillingMode::VaultedApiKey, |l| {
+			l.credential_mode
+		});
+	check_request_budgets(&log, resolved_credential_mode)?;
 
 	// For Dynamic backends, re-resolve the target from the (now potentially transformed)
 	// request URI (or re-evaluate the target expression, if any dynamic metadata it reads
@@ -3108,7 +3202,44 @@ async fn make_backend_call(
 			// First, we process the incoming request. This entails translating to the relevant provider,
 			// and parsing the request to build the LLMRequest for logging/etc, and applying LLM policies like
 			// prompt enrichment, prompt guard, etc.
+			let responses_ws = is_websocket_upgrade_req(&req)
+				&& (route_type == RouteType::Responses
+					|| (route_type == RouteType::Detect && req.uri().path().ends_with("/responses")));
 			match route_type {
+				_ if responses_ws => {
+					llm
+						.provider
+						.setup_request(
+							&mut req,
+							RouteType::Responses,
+							None,
+							llm.path_override.as_deref(),
+							llm.path_prefix.as_deref(),
+							llm.host_override.is_some(),
+							Some(&mut backend_call.target),
+							Some(inputs.model_catalog.as_handle()),
+						)
+						.map_err(ProxyError::Processing)?;
+					let query_model = http::as_url(req.uri())
+						.map_err(ProxyError::Processing)?
+						.query_pairs()
+						.find(|(k, v)| k == "model" && !v.is_empty())
+						.map(|(_, v)| strng::new(v));
+					let request_model = query_model
+						.or_else(|| llm.provider.override_model())
+						.unwrap_or_default();
+					log.add(|l| {
+						l.llm_request = Some(LLMRequest {
+							input_format: InputFormat::Responses,
+							cache_convention: llm::CacheTokenConvention::pending(),
+							request_model,
+							streaming: true,
+							provider: llm.provider.provider(),
+							..Default::default()
+						})
+					});
+					(req, LLMResponsePolicies::default(), None)
+				},
 				RouteType::Completions
 				| RouteType::Messages
 				| RouteType::Responses
@@ -4959,6 +5090,18 @@ fn get_request_upgrade_type(headers: &HeaderMap) -> Option<HeaderValue> {
 	HeaderValue::from_str(&protocols.join(", ")).ok()
 }
 
+fn is_websocket_upgrade_req(req: &Request) -> bool {
+	req.method() == ::http::Method::GET
+		&& get_upgrade_type(req.headers())
+			.and_then(|v| {
+				v.to_str().ok().map(|s| {
+					s.split(',')
+						.any(|p| p.trim().eq_ignore_ascii_case("websocket"))
+				})
+			})
+			.unwrap_or(false)
+}
+
 fn get_upgrade_type(headers: &HeaderMap) -> Option<HeaderValue> {
 	if let Some(con) = headers.typed_get::<headers::Connection>() {
 		if con.contains(http::header::UPGRADE) {
@@ -5702,6 +5845,7 @@ impl PolicyClient {
 		Box::pin(async move {
 			let mut response_policies = Default::default();
 			let mut substrate_state = None;
+			let mut attempted_providers = Vec::new();
 			let call = Box::pin(
 				make_backend_call(
 					self.inputs.clone(),
@@ -5715,6 +5859,8 @@ impl PolicyClient {
 					None,
 					&mut response_policies,
 					&mut substrate_state,
+					&mut attempted_providers,
+					false,
 				)
 				.assert_size::<{ MAKE_BACKEND_CALL_FUTURE_SIZE }>(),
 			);

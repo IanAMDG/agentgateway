@@ -68,7 +68,10 @@ impl ProxyError {
 			ProxyError::ModelRouter(e) => e.reason(),
 			ProxyError::McpAuthenticationFailure(_, _) => ProxyResponseReason::JwtAuth,
 			ProxyError::BasicAuthenticationFailure(_) => ProxyResponseReason::BasicAuth,
-			ProxyError::APIKeyAuthenticationFailure(_) => ProxyResponseReason::APIKeyAuth,
+			ProxyError::APIKeyAuthenticationFailure(_)
+			| ProxyError::BackendAuthenticationFailed(
+				http::auth::BackendAuthError::SubscriptionCredential(_),
+			) => ProxyResponseReason::APIKeyAuth,
 			ProxyError::ExternalAuthorizationFailed(_) => ProxyResponseReason::ExtAuth,
 			ProxyError::MCP(mcp::Error::RateLimited { .. }) => ProxyResponseReason::RateLimit,
 			ProxyError::MCP(mcp::Error::Authorization(..)) => ProxyResponseReason::Authorization,
@@ -529,6 +532,7 @@ impl ProxyError {
 			ProxyError::BackendAuthenticationFailed(ref error) => match error {
 				http::auth::BackendAuthError::Local(_) => StatusCode::INTERNAL_SERVER_ERROR,
 				http::auth::BackendAuthError::CredentialProvider(_) => StatusCode::BAD_GATEWAY,
+				http::auth::BackendAuthError::SubscriptionCredential(_) => StatusCode::UNAUTHORIZED,
 			},
 			ProxyError::InvalidBackendType => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::ExtProc(_) => StatusCode::INTERNAL_SERVER_ERROR,

@@ -66,6 +66,26 @@ pub mod proto {
 #[derive(Default, ::cel::DynamicType)]
 pub struct ExtAuthzDynamicMetadata(serde_json::Map<String, JsonValue>);
 
+/// Request headers explicitly injected by an [`ExtAuthz`] policy during this request.
+#[derive(Clone, Debug, Default)]
+pub struct ExtAuthzInjectedHeaders(std::collections::HashSet<HeaderName>);
+
+impl ExtAuthzInjectedHeaders {
+	pub fn contains(&self, name: &HeaderName) -> bool {
+		self.0.contains(name)
+	}
+}
+
+fn record_injected_header(req: &mut Request, name: HeaderName) {
+	if let Some(existing) = req.extensions_mut().get_mut::<ExtAuthzInjectedHeaders>() {
+		existing.0.insert(name);
+		return;
+	}
+	let mut set = std::collections::HashSet::new();
+	set.insert(name);
+	req.extensions_mut().insert(ExtAuthzInjectedHeaders(set));
+}
+
 #[apply(schema!)]
 pub struct BodyOptions {
 	/// Maximum request body size to send to the authorization service. Defaults to 8192 bytes.
@@ -857,6 +877,7 @@ impl ExtAuthz {
 				if let Some(h) = resp.headers().get(k) {
 					// TODO: today we always insert. We should consider adding a mode to append.
 					req.headers_mut().insert(k.clone(), h.clone());
+					record_injected_header(req, k.clone());
 					included_headers.insert(k.clone(), h.clone());
 				}
 			}
@@ -1264,7 +1285,14 @@ impl CachedGrpcPolicyResponse {
 						req.headers_mut().remove(header_name);
 					}
 				}
-				process_headers(req.into(), headers, None);
+				process_headers(req.into(), headers.clone(), None);
+				for header in headers {
+					if let Some(h) = header.header
+						&& let Ok(hn) = HeaderName::from_bytes(h.key.as_bytes())
+					{
+						record_injected_header(req, hn);
+					}
+				}
 				apply_query_parameters_to_request(
 					req,
 					&query_parameters_to_set,
@@ -1319,7 +1347,8 @@ impl CachedHttpPolicyResponse {
 			} => {
 				for (name, value) in headers {
 					if let Some(name) = name {
-						req.headers_mut().insert(name, value);
+						req.headers_mut().insert(name.clone(), value);
+						record_injected_header(req, name);
 					}
 				}
 				if let Some(dynamic_metadata) = dynamic_metadata {

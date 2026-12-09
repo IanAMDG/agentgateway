@@ -135,6 +135,9 @@ pub struct Budget {
 	/// lifetime of the budget and is never reset.
 	#[serde(default)]
 	pub window: Option<BudgetWindow>,
+	/// Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).
+	#[serde(default)]
+	pub billing_mode: BudgetBillingMode,
 	/// Action taken when the budget is exceeded.
 	pub on_budget_exceeded: BudgetExceededAction,
 }
@@ -233,6 +236,44 @@ pub struct BudgetWindow {
 	#[serde(with = "serde_dur")]
 	#[cfg_attr(feature = "schema", schemars(with = "String"))]
 	pub rolling: Duration,
+}
+
+#[apply(schema_de!)]
+#[derive(Copy, Default, Eq, PartialEq, Hash)]
+pub enum BudgetBillingMode {
+	/// Charge and enforce only requests authenticated with vaulted paid API keys (`VaultedApiKey`).
+	#[default]
+	#[serde(rename = "Paid")]
+	Paid,
+	/// Charge and enforce only requests authenticated with subscription credentials
+	/// (`SeatPassthrough` or `SeatPool`).
+	#[serde(rename = "Seat")]
+	Seat,
+	/// Charge and enforce regardless of credential billing mode.
+	#[serde(rename = "All")]
+	All,
+}
+
+impl BudgetBillingMode {
+	pub fn matches(self, mode: crate::llm::CredentialBillingMode) -> bool {
+		match self {
+			Self::Paid => mode == crate::llm::CredentialBillingMode::VaultedApiKey,
+			Self::Seat => matches!(
+				mode,
+				crate::llm::CredentialBillingMode::SeatPassthrough
+					| crate::llm::CredentialBillingMode::SeatPool
+			),
+			Self::All => true,
+		}
+	}
+
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Paid => "Paid",
+			Self::Seat => "Seat",
+			Self::All => "All",
+		}
+	}
 }
 
 #[apply(schema_de!)]
@@ -443,11 +484,18 @@ impl BudgetPolicy {
 	}
 
 	/// Refreshes each matched counter before a request, logs exceeded budgets, and returns the first
-	/// exceeded budget configured to block. Audit-only budgets never block the request.
-	fn check(&self, budgets: &MatchedBudgets) -> anyhow::Result<Option<BudgetExceeded>> {
+	/// exceeded budget configured to block whose billing mode matches `predicate`.
+	fn check_matching(
+		&self,
+		budgets: &MatchedBudgets,
+		predicate: impl Fn(BudgetBillingMode) -> bool,
+	) -> anyhow::Result<Option<BudgetExceeded>> {
 		let now = Utc::now();
 		let mut blocked = None;
 		for budget in &budgets.budgets {
+			if !predicate(budget.billing_mode) {
+				continue;
+			}
 			let budget_id = budget_id(&budgets.api_key_id, budget);
 			let (used, window_end, rolling) = {
 				let mut counter = self
@@ -466,6 +514,7 @@ impl BudgetPolicy {
 					used = %used,
 					limit_unit = budget.limit.unit.as_str(),
 					limit_amount = %budget.limit.amount,
+					billing_mode = budget.billing_mode.as_str(),
 					exceeded,
 					"API key budget exceeded"
 				);
@@ -477,6 +526,7 @@ impl BudgetPolicy {
 					used = %used,
 					limit_unit = budget.limit.unit.as_str(),
 					limit_amount = %budget.limit.amount,
+					billing_mode = budget.billing_mode.as_str(),
 					exceeded,
 					"API key budget checked"
 				);
@@ -499,11 +549,35 @@ impl BudgetPolicy {
 		Ok(blocked)
 	}
 
+	pub fn check_for_mode(
+		&self,
+		budgets: &MatchedBudgets,
+		mode: crate::llm::CredentialBillingMode,
+	) -> anyhow::Result<Option<BudgetExceeded>> {
+		self.check_matching(budgets, |billing_mode| billing_mode.matches(mode))
+	}
+
+	pub fn check_all_modes(
+		&self,
+		budgets: &MatchedBudgets,
+	) -> anyhow::Result<Option<BudgetExceeded>> {
+		self.check_matching(budgets, |billing_mode| {
+			billing_mode == BudgetBillingMode::All
+		})
+	}
+
 	/// Charges completed response cost or tokens to each in-memory counter and its pending database
-	/// delta. A counter is advanced first if the request crossed a window boundary.
-	fn settle(&self, budgets: &MatchedBudgets, response: &LLMContext) {
+	/// delta whose billing mode matches the response credential mode. A counter is advanced first if
+	/// the request crossed a window boundary.
+	pub(crate) fn settle(&self, budgets: &MatchedBudgets, response: &LLMContext) {
 		let now = Utc::now();
+		let credential_mode = response
+			.credential_mode
+			.unwrap_or(crate::llm::CredentialBillingMode::VaultedApiKey);
 		for budget in &budgets.budgets {
+			if !budget.billing_mode.matches(credential_mode) {
+				continue;
+			}
 			let charged = match budget.limit.unit {
 				BudgetLimitUnit::Usd => response.cost.as_ref().map(|cost| cost.total()),
 				BudgetLimitUnit::Tokens => response.total_tokens.map(Decimal::from),
@@ -546,6 +620,13 @@ impl BudgetPolicy {
 }
 
 impl BudgetSettlement {
+	pub fn check_for_mode(
+		&self,
+		mode: crate::llm::CredentialBillingMode,
+	) -> anyhow::Result<Option<BudgetExceeded>> {
+		self.policy.check_for_mode(&self.budgets, mode)
+	}
+
 	pub fn settle(self, response: &LLMContext) {
 		self.policy.settle(&self.budgets, response);
 	}
@@ -563,7 +644,7 @@ impl crate::store::RequestPolicyTrait for BudgetPolicy {
 		};
 
 		if let Some(exceeded) = self
-			.check(&budgets)
+			.check_all_modes(&budgets)
 			.map_err(crate::proxy::ProxyError::Processing)?
 		{
 			return Err(crate::proxy::ProxyError::BudgetExceeded(exceeded));
@@ -741,6 +822,7 @@ CREATE TABLE budget_usage (
 			window: Some(BudgetWindow {
 				rolling: Duration::from_secs(60 * 60),
 			}),
+			billing_mode: BudgetBillingMode::default(),
 			on_budget_exceeded: BudgetExceededAction::Block,
 		};
 		let now = Utc::now();
@@ -822,6 +904,7 @@ CREATE TABLE budget_usage (
 			window: Some(BudgetWindow {
 				rolling: Duration::from_secs(60 * 60),
 			}),
+			billing_mode: BudgetBillingMode::default(),
 			on_budget_exceeded: BudgetExceededAction::Block,
 		};
 		let mut expired_residue =
@@ -1184,6 +1267,122 @@ CREATE TABLE budget_usage (
 			&pool,
 			"sqlite_upsert.sql",
 			"SELECT window_start, window_end, used_amount FROM budget_usage WHERE budget_id = ?"
+		);
+	}
+
+	#[tokio::test]
+	async fn billing_mode_separates_seat_and_paid_check_and_settle() {
+		let pool = sqlx::sqlite::SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.unwrap();
+		let keys: crate::http::apikey::LocalAPIKeys = serde_json::from_value(serde_json::json!({
+			"keys": [{
+				"key": "sk-split",
+				"metadata": {"name": "split-key"},
+				"budgets": [
+					{
+						"name": "seat-tokens",
+						"billingMode": "Seat",
+						"limit": {"unit": "Tokens", "amount": 100},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					},
+					{
+						"name": "paid-tokens",
+						"billingMode": "Paid",
+						"limit": {"unit": "Tokens", "amount": 50},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					},
+					{
+						"name": "all-tokens",
+						"billingMode": "All",
+						"limit": {"unit": "Tokens", "amount": 500},
+						"window": {"rolling": "1h"},
+						"onBudgetExceeded": "Block"
+					}
+				]
+			}]
+		}))
+		.unwrap();
+		let authentication = keys.compile().unwrap();
+		let policy = Arc::new(BudgetPolicy::default());
+		policy
+			.initialize(crate::database::DatabasePool::Sqlite(pool))
+			.await
+			.unwrap();
+		policy.register(&authentication, false).unwrap();
+
+		let matched = authentication
+			.users
+			.values()
+			.find_map(|p| p.budgets.clone())
+			.expect("matched budgets");
+
+		let mut seat_resp = LLMContext::from_llm_info(
+			crate::llm::LLMInfo::new(
+				crate::llm::LLMRequest::default(),
+				crate::llm::LLMResponse {
+					total_tokens: Some(40),
+					..Default::default()
+				},
+			),
+			None,
+		);
+		seat_resp.credential_mode = Some(crate::llm::CredentialBillingMode::SeatPassthrough);
+		policy.settle(&matched, &seat_resp);
+
+		let mut paid_resp = LLMContext::from_llm_info(
+			crate::llm::LLMInfo::new(
+				crate::llm::LLMRequest::default(),
+				crate::llm::LLMResponse {
+					total_tokens: Some(60),
+					..Default::default()
+				},
+			),
+			None,
+		);
+		paid_resp.credential_mode = Some(crate::llm::CredentialBillingMode::VaultedApiKey);
+		policy.settle(&matched, &paid_resp);
+
+		let status = policy.status(Some("split-key")).unwrap();
+		assert_eq!(status.budgets.len(), 3);
+		let by_name: std::collections::HashMap<_, _> = status
+			.budgets
+			.iter()
+			.map(|b| (b.name.as_str(), b))
+			.collect();
+		assert_eq!(by_name["seat-tokens"].billing_mode, "Seat");
+		assert_eq!(by_name["seat-tokens"].usage.used, "40");
+		assert!(!by_name["seat-tokens"].usage.exceeded);
+
+		assert_eq!(by_name["paid-tokens"].billing_mode, "Paid");
+		assert_eq!(by_name["paid-tokens"].usage.used, "60");
+		assert!(by_name["paid-tokens"].usage.exceeded);
+
+		assert_eq!(by_name["all-tokens"].billing_mode, "All");
+		assert_eq!(by_name["all-tokens"].usage.used, "100");
+
+		// Exhausted Paid blocks VaultedApiKey, does NOT block SeatPassthrough or SeatPool.
+		assert!(
+			policy
+				.check_for_mode(&matched, crate::llm::CredentialBillingMode::SeatPassthrough)
+				.unwrap()
+				.is_none()
+		);
+		assert!(
+			policy
+				.check_for_mode(&matched, crate::llm::CredentialBillingMode::SeatPool)
+				.unwrap()
+				.is_none()
+		);
+		assert!(
+			policy
+				.check_for_mode(&matched, crate::llm::CredentialBillingMode::VaultedApiKey)
+				.unwrap()
+				.is_some()
 		);
 	}
 }

@@ -1740,6 +1740,18 @@ pub struct LLMContext {
 	#[dynamic(rename = "costStatus", with_value = "cost_status_to_value")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cost_status: Option<llm::catalog::CostLookupStatus>,
+	/// Billing classification of the credential used for this request (`vaulted_api_key`, `seat_passthrough`, or `seat_pool`).
+	#[dynamic(rename = "credentialMode", with_value = "credential_mode_to_value")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub credential_mode: Option<llm::CredentialBillingMode>,
+	/// Optional pool seat identifier when `ext_authz` supplied a pooled seat (`seat_pool`).
+	#[dynamic(rename = "seatId")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub seat_id: Option<Strng>,
+	/// Whether a 429/failure on a subscription seat spilled over to a vaulted API key fallback.
+	#[dynamic(rename = "spilledOver")]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub spilled_over: bool,
 }
 
 impl LLMContext {
@@ -1895,6 +1907,9 @@ impl From<llm::LLMRequest> for LLMContext {
 			cost_rates: None,
 			cost_status: None,
 			model: None,
+			credential_mode: None,
+			seat_id: None,
+			spilled_over: false,
 		}
 	}
 }
@@ -1946,6 +1961,10 @@ fn cost_status_to_value(c: &Option<llm::catalog::CostLookupStatus>) -> Value<'_>
 	c.map_or(Value::Null, |status| {
 		Value::String(llm::catalog::status_name(status).into())
 	})
+}
+
+fn credential_mode_to_value(c: &Option<llm::CredentialBillingMode>) -> Value<'_> {
+	c.map_or(Value::Null, |mode| Value::String(mode.as_str().into()))
 }
 
 fn service_tier_to_value(c: &Option<llm::catalog::PricingTier>) -> Value<'_> {
@@ -2658,6 +2677,9 @@ pub fn full_example_executor() -> ExecutorSerde {
 			cost_rates: None,
 			cost_status: None,
 			model: None,
+			credential_mode: None,
+			seat_id: None,
+			spilled_over: false,
 		}),
 		mcp: Some(MCPInfo {
 			method_name: Some("tools/call".into()),

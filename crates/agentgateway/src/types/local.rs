@@ -992,6 +992,7 @@ pub enum LocalBuiltinModelAIProvider {
 	Anthropic,
 	Bedrock,
 	Azure,
+	Codex(crate::llm::codex::Provider),
 	Copilot,
 	Custom(custom::Provider),
 }
@@ -2632,6 +2633,9 @@ impl LocalBackendAuth {
 			Some(LocalBackendAuthKind::CrossAppAccess(auth)) => {
 				Some(BackendAuthKind::CrossAppAccess(auth))
 			},
+			Some(LocalBackendAuthKind::SubscriptionPassthrough(auth)) => {
+				Some(BackendAuthKind::SubscriptionPassthrough(auth))
+			},
 			None => None,
 		};
 		let mut credentials = Vec::with_capacity(self.credentials.len());
@@ -2731,6 +2735,9 @@ enum LocalBackendAuthKind {
 	/// Use Cross App Access (Identity Assertion / ID-JAG) to obtain a backend access token.
 	#[serde(rename = "crossAppAccess")]
 	CrossAppAccess(Box<crate::http::auth::CrossAppAccessAuth>),
+	/// Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.
+	#[serde(rename = "subscriptionPassthrough")]
+	SubscriptionPassthrough(Box<crate::http::auth::SubscriptionPassthroughAuth>),
 }
 
 #[apply(schema_de!)]
@@ -4859,6 +4866,7 @@ fn ensure_ai_provider_model(provider: &mut AIProvider, model: &str) {
 	match provider {
 		AIProvider::Anthropic(p) => p.model_override = p.model_override.clone().or_else(model),
 		AIProvider::OpenAI(p) => p.model_override = p.model_override.clone().or_else(model),
+		AIProvider::Codex(p) => p.model_override = p.model_override.clone().or_else(model),
 		AIProvider::Copilot(p) => p.model_override = p.model_override.clone().or_else(model),
 		AIProvider::Gemini(p) => p.model_override = p.model_override.clone().or_else(model),
 		AIProvider::Custom(p) => p.model_override = p.model_override.clone().or_else(model),
@@ -5041,6 +5049,12 @@ async fn convert_llm_config(
 			LocalModelAIProvider::Builtin(LocalBuiltinModelAIProvider::Copilot) => {
 				AIProvider::Copilot(copilot::Provider {
 					model_override: model,
+				})
+			},
+			LocalModelAIProvider::Builtin(LocalBuiltinModelAIProvider::Codex(codex)) => {
+				AIProvider::Codex(crate::llm::codex::Provider {
+					model_override: model.or_else(|| codex.model_override.clone()),
+					account_id_override: codex.account_id_override.clone(),
 				})
 			},
 			LocalModelAIProvider::Builtin(LocalBuiltinModelAIProvider::Gemini) => {

@@ -133,6 +133,7 @@ fn override_ai_provider_model(provider: &mut AIProvider, model: &str) {
 	match provider {
 		AIProvider::Anthropic(provider) => provider.model_override = model,
 		AIProvider::OpenAI(provider) => provider.model_override = model,
+		AIProvider::Codex(provider) => provider.model_override = model,
 		AIProvider::Copilot(provider) => provider.model_override = model,
 		AIProvider::Gemini(provider) => provider.model_override = model,
 		AIProvider::Custom(provider) => provider.model_override = model,

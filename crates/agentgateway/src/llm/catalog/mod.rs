@@ -240,32 +240,48 @@ impl ModelCatalog {
 		let convention = info.request.cache_convention;
 		let state = self.state.load();
 		let snapshot = &state.snapshot;
-		let primary = |resp: &LLMResponse| {
+		let primary_for_provider = |lookup_provider: &str, resp: &LLMResponse, record_missing: bool| {
 			for model in [&info.response.served_model, &info.response.provider_model]
 				.into_iter()
 				.flatten()
 			{
-				let projection =
-					snapshot.project_with_missing_trace(provider, model.as_str(), resp, convention, false);
+				let projection = snapshot.project_with_missing_trace(
+					lookup_provider,
+					model.as_str(),
+					resp,
+					convention,
+					false,
+				);
 				if projection.status != CostLookupStatus::Missing {
 					return projection;
 				}
 			}
 			let original_model = info.request.original_model.as_ref();
 			let projection = snapshot.project_with_missing_trace(
-				provider,
+				lookup_provider,
 				info.request.request_model.as_str(),
 				resp,
 				convention,
-				original_model.is_none(),
+				record_missing && original_model.is_none(),
 			);
 			// Last resort: the model the client asked for, before any virtual model or alias rewrite.
 			match original_model {
 				Some(original_model) if projection.status == CostLookupStatus::Missing => {
-					snapshot.project(provider, original_model.as_str(), resp, convention)
+					snapshot.project(lookup_provider, original_model.as_str(), resp, convention)
 				},
 				_ => projection,
 			}
+		};
+		let primary = |resp: &LLMResponse| {
+			let fallback_openai = provider == agent_llm::codex::Provider::NAME.as_str();
+			let projection = primary_for_provider(provider, resp, !fallback_openai);
+			if projection.status == CostLookupStatus::Missing && fallback_openai {
+				let fallback = primary_for_provider("openai", resp, true);
+				if fallback.status != CostLookupStatus::Missing {
+					return fallback;
+				}
+			}
+			projection
 		};
 		if info.response.usage_lines.is_empty() {
 			return primary(&info.response);

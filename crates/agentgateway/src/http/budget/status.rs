@@ -29,6 +29,8 @@ pub struct BudgetStatus {
 	pub window: BudgetStatusWindow,
 	/// Action taken when the budget is exceeded: `Audit` or `Block`.
 	pub on_budget_exceeded: String,
+	/// Credential billing mode tracked by this budget: `Paid`, `Seat`, or `All`.
+	pub billing_mode: String,
 	/// When the usage was last recorded or reset, in milliseconds since the Unix epoch.
 	pub updated_at: i64,
 }
@@ -113,6 +115,7 @@ impl BudgetPolicy {
 						expired,
 					},
 					on_budget_exceeded: definition.budget.on_budget_exceeded.as_str().to_owned(),
+					billing_mode: definition.budget.billing_mode.as_str().to_owned(),
 					updated_at: counter.updated_at.timestamp_millis(),
 				})
 			})

@@ -406,6 +406,7 @@ enum RequestedModelLocation {
 	Body,
 	Multipart,
 	Path,
+	Query,
 }
 
 impl ModelRouter {
@@ -483,7 +484,7 @@ impl ModelRouter {
 				);
 			}
 		}
-		if is_responses_websocket(req) {
+		if is_responses_websocket(req) && query_model(req).is_none() {
 			let mut response = llm_error_response(
 				::http::StatusCode::METHOD_NOT_ALLOWED,
 				"Responses WebSocket transport is not supported. Use HTTP POST instead.",
@@ -1054,9 +1055,11 @@ pub(crate) async fn set_llm_cel_context(req: &mut Request, include_body: bool) -
 		.extensions_mut()
 		.remove::<cel::RequestModel>()
 		.map(|m| m.original_model);
-	let include_json_body = include_body && multipart_boundary(req).is_none();
-	let path_model = llm::types::detect::extract_model_from_path(req.uri().path()).is_some();
-	if include_json_body || !path_model {
+	let include_json_body =
+		include_body && multipart_boundary(req).is_none() && !is_responses_websocket(req);
+	let has_direct_model = llm::types::detect::extract_model_from_path(req.uri().path()).is_some()
+		|| (is_responses_websocket(req) && query_model(req).is_some());
+	if include_json_body || (!has_direct_model && !is_responses_websocket(req)) {
 		// Reject unreadable bodies (too large, or failing to decode) rather than evaluating policies
 		// without the model. A failed decode also leaves the body unusable.
 		body_bytes(req).await?;
@@ -1106,6 +1109,14 @@ async fn json_body(req: &mut Request) -> RouterResult<&Value> {
 }
 
 async fn requested_model(req: &mut Request) -> RouterResult<RequestedModel> {
+	if is_responses_websocket(req)
+		&& let Some(model) = query_model(req)
+	{
+		return Ok(RequestedModel {
+			model,
+			location: RequestedModelLocation::Query,
+		});
+	}
 	let path = req.uri().path();
 	if let Some(model) = crate::llm::types::detect::extract_model_from_path(path) {
 		return Ok(RequestedModel {
@@ -1150,7 +1161,42 @@ async fn rewrite_request_model(
 		RequestedModelLocation::Body => rewrite_body_model(req, target, fields),
 		RequestedModelLocation::Path => rewrite_uri_model(req, target),
 		RequestedModelLocation::Multipart => rewrite_multipart_request_model(req, target).await,
+		RequestedModelLocation::Query => rewrite_query_model(req, target),
 	}
+}
+
+fn query_model(req: &Request) -> Option<String> {
+	crate::http::as_url(req.uri()).ok().and_then(|url| {
+		url
+			.query_pairs()
+			.find(|(k, v)| k == "model" && !v.is_empty())
+			.map(|(_, v)| v.into_owned())
+	})
+}
+
+fn rewrite_query_model(req: &mut Request, target: &str) -> RouterResult<()> {
+	let Ok(url) = crate::http::as_url(req.uri()) else {
+		return Ok(());
+	};
+	let pairs: Vec<(String, String)> = url
+		.query_pairs()
+		.filter(|(k, _)| k != "model")
+		.map(|(k, v)| (k.into_owned(), v.into_owned()))
+		.collect();
+	let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+	for (k, v) in pairs {
+		serializer.append_pair(&k, &v);
+	}
+	serializer.append_pair("model", target);
+	let query = serializer.finish();
+	let path = req.uri().path().to_string();
+	let _ = http::modify_req_uri(req, |uri| {
+		uri.path_and_query = Some(::http::uri::PathAndQuery::from_maybe_shared(format!(
+			"{path}?{query}"
+		))?);
+		Ok(())
+	});
+	Ok(())
 }
 
 /// Sets `model` and any callout-selected `fields` on the cached JSON body, and re-serializes it.

@@ -1,0 +1,82 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+config:
+  database:
+    url: "sqlite::memory:"
+frontendPolicies:
+  accessLog:
+    add:
+      llm.credential_mode: llm.credentialMode
+      llm.seat_id: llm.seatId
+      llm.spilled_over: llm.spilledOver
+binds:
+- port: 3000
+  listeners:
+  - name: oauth-seat-pool
+    routes:
+    - name: codex-seat-pool
+      matches:
+      - path:
+          pathPrefix: /
+      policies:
+        apiKey:
+          mode: strict
+          location:
+            header:
+              name: x-gateway-key
+          keys:
+          - key: gw-demo-user-key
+            metadata:
+              name: pool-tenant
+            budgets:
+            - name: pool-seat-tokens
+              billingMode: Seat
+              limit:
+                unit: Tokens
+                amount: 2000000
+              window:
+                rolling: 24h
+              onBudgetExceeded: Block
+            - name: paid-spillover-usd
+              billingMode: Paid
+              limit:
+                unit: USD
+                amount: 25
+              window:
+                rolling: 24h
+              onBudgetExceeded: Block
+        extAuthz:
+          host: localhost:8081
+          protocol:
+            http:
+              path: '"/authorize"'
+              includeResponseHeaders:
+              - x-upstream-authorization
+              - x-gateway-credential-mode
+              - x-gateway-seat-id
+              - chatgpt-account-id
+        ai:
+          routes:
+            /v1/responses: responses
+        retry:
+          attempts: 2
+          codes: [429]
+      backends:
+      - ai:
+          groups:
+          - providers:
+            - name: codex-pool
+              provider:
+                codex: {}
+              policies:
+                backendAuth:
+                  subscriptionPassthrough:
+                    sourceHeader: x-upstream-authorization
+                    passthroughHeaders:
+                    - chatgpt-account-id
+          - providers:
+            - name: openai-vault
+              provider:
+                openAI: {}
+              policies:
+                backendAuth:
+                  key: $OPENAI_API_KEY

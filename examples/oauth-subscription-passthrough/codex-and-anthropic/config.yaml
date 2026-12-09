@@ -1,0 +1,138 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+config:
+  database:
+    url: "sqlite::memory:"
+frontendPolicies:
+  accessLog:
+    add:
+      llm.credential_mode: llm.credentialMode
+      llm.seat_id: llm.seatId
+      llm.spilled_over: llm.spilledOver
+binds:
+- port: 3000
+  listeners:
+  - name: oauth-passthrough
+    routes:
+    - name: codex-with-openai-failover
+      matches:
+      - path:
+          pathPrefix: /openai
+      policies:
+        urlRewrite:
+          path:
+            prefix: /
+        apiKey:
+          mode: strict
+          location:
+            header:
+              name: x-gateway-key
+          keys:
+          - key: gw-demo-user-key
+            metadata:
+              name: demo-user
+            budgets:
+            - name: seat-daily-tokens
+              billingMode: Seat
+              limit:
+                unit: Tokens
+                amount: 1000000
+              window:
+                rolling: 24h
+              onBudgetExceeded: Audit
+            - name: paid-spillover-usd
+              billingMode: Paid
+              limit:
+                unit: USD
+                amount: 10
+              window:
+                rolling: 24h
+              onBudgetExceeded: Block
+        ai:
+          routes:
+            /v1/responses: responses
+        retry:
+          attempts: 2
+          codes: [429]
+      backends:
+      - ai:
+          groups:
+          - providers:
+            - name: codex-seat
+              provider:
+                codex: {}
+              policies:
+                backendAuth:
+                  subscriptionPassthrough:
+                    sourceHeader: x-upstream-authorization
+                    requiredPrefix: eyJ
+                    passthroughHeaders:
+                    - chatgpt-account-id
+          - providers:
+            - name: openai-vault
+              provider:
+                openAI: {}
+              policies:
+                backendAuth:
+                  key: $OPENAI_API_KEY
+    - name: anthropic-oauth-with-failover
+      matches:
+      - path:
+          pathPrefix: /anthropic
+      policies:
+        urlRewrite:
+          path:
+            prefix: /
+        apiKey:
+          mode: strict
+          location:
+            header:
+              name: x-gateway-key
+          keys:
+          - key: gw-demo-user-key
+            metadata:
+              name: demo-user
+            budgets:
+            - name: seat-daily-tokens
+              billingMode: Seat
+              limit:
+                unit: Tokens
+                amount: 1000000
+              window:
+                rolling: 24h
+              onBudgetExceeded: Audit
+            - name: paid-spillover-usd
+              billingMode: Paid
+              limit:
+                unit: USD
+                amount: 10
+              window:
+                rolling: 24h
+              onBudgetExceeded: Block
+        ai:
+          routes:
+            /v1/messages: messages
+        retry:
+          attempts: 2
+          codes: [429]
+      backends:
+      - ai:
+          groups:
+          - providers:
+            - name: anthropic-seat
+              provider:
+                anthropic: {}
+              policies:
+                backendAuth:
+                  subscriptionPassthrough:
+                    sourceHeader: x-upstream-authorization
+                    requiredPrefix: sk-ant-oat
+                    passthroughHeaders:
+                    - anthropic-beta
+                    - anthropic-version
+          - providers:
+            - name: anthropic-vault
+              provider:
+                anthropic: {}
+              policies:
+                backendAuth:
+                  key: $ANTHROPIC_API_KEY
