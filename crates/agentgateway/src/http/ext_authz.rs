@@ -66,6 +66,11 @@ pub mod proto {
 #[derive(Default, ::cel::DynamicType)]
 pub struct ExtAuthzDynamicMetadata(serde_json::Map<String, JsonValue>);
 
+/// Header names configured on a route's subscription passthrough auth policies that must
+/// prevent caching an [`ExtAuthz`] allow response when injected.
+#[derive(Clone, Debug)]
+pub struct SubscriptionCacheExcludedHeaders(pub Arc<Vec<HeaderName>>);
+
 /// Request headers explicitly injected by an [`ExtAuthz`] policy during this request,
 /// storing the exact header value applied by the authorization service.
 #[derive(Clone, Debug, Default)]
@@ -215,6 +220,9 @@ pub struct CacheConfig {
 	/// Maximum number of results to keep in the cache.
 	#[serde(default = "default_cache_entries")]
 	pub max_entries: usize,
+	/// Header names that, if injected by an Allow response, prevent caching that response.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub exclude_when_injecting: Vec<Strng>,
 }
 
 impl CacheConfig {
@@ -736,7 +744,7 @@ impl ExtAuthz {
 		let Some(cache) = &self.cache else {
 			return;
 		};
-		if contains_pooled_credential_headers(&response) {
+		if contains_pooled_credential_headers(&response, cache, req) {
 			pol_event!(
 				Severity::Info,
 				"skip inserting {key:?} into cache; response injects pooled credential headers"
@@ -1446,19 +1454,42 @@ fn should_cache_http_direct_response(status: StatusCode) -> bool {
 fn is_pooled_credential_header_name(name: &str) -> bool {
 	name.eq_ignore_ascii_case(crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR)
 		|| name.eq_ignore_ascii_case(crate::http::auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR)
+		|| name.eq_ignore_ascii_case(crate::http::auth::DEFAULT_SEAT_ID_HEADER_STR)
+		|| name.eq_ignore_ascii_case(::http::header::AUTHORIZATION.as_str())
 }
 
-fn contains_pooled_credential_headers(response: &CachedPolicyResponse) -> bool {
+fn is_cache_excluded_header(name: &str, cache: &CacheConfig, req: &Request) -> bool {
+	is_pooled_credential_header_name(name)
+		|| cache
+			.exclude_when_injecting
+			.iter()
+			.any(|excluded| name.eq_ignore_ascii_case(excluded.as_str()))
+		|| req
+			.extensions()
+			.get::<SubscriptionCacheExcludedHeaders>()
+			.is_some_and(|excluded| {
+				excluded
+					.0
+					.iter()
+					.any(|header| name.eq_ignore_ascii_case(header.as_str()))
+			})
+}
+
+fn contains_pooled_credential_headers(
+	response: &CachedPolicyResponse,
+	cache: &CacheConfig,
+	req: &Request,
+) -> bool {
 	match response {
 		CachedPolicyResponse::Http(CachedHttpPolicyResponse::Allow { headers, .. }) => headers
 			.keys()
-			.any(|name| is_pooled_credential_header_name(name.as_str())),
+			.any(|name| is_cache_excluded_header(name.as_str(), cache, req)),
 		CachedPolicyResponse::Grpc(CachedGrpcPolicyResponse::Allow { headers, .. }) => {
 			headers.iter().any(|opt| {
 				opt
 					.header
 					.as_ref()
-					.is_some_and(|h| is_pooled_credential_header_name(&h.key))
+					.is_some_and(|h| is_cache_excluded_header(&h.key, cache, req))
 			})
 		},
 		_ => false,
@@ -1735,6 +1766,7 @@ mod trust_marker_tests {
 			)],
 			ttl: Arc::new(cel::Expression::new_strict("duration('60s')").expect("cel ttl")),
 			max_entries: 16,
+			exclude_when_injecting: Vec::new(),
 		};
 		let authz = ExtAuthz {
 			target: SimpleBackendReferenceWithPolicies {
@@ -1835,5 +1867,140 @@ mod trust_marker_tests {
 			}),
 		);
 		assert_eq!(authz.lookup_cache(&req_safe).1, CacheLookup::Hit);
+	}
+
+	#[test]
+	fn insert_cache_skips_seat_id_authorization_and_configured_exclusions() {
+		let cache_cfg = CacheConfig {
+			key: vec![Arc::new(
+				cel::Expression::new_strict("request.path").expect("cel key"),
+			)],
+			ttl: Arc::new(cel::Expression::new_strict("duration('60s')").expect("cel ttl")),
+			max_entries: 16,
+			exclude_when_injecting: vec![strng::literal!("X-Custom-Pool-Token")],
+		};
+		let authz = ExtAuthz {
+			target: SimpleBackendReferenceWithPolicies {
+				target: Arc::new(SimpleBackendReference::Invalid),
+				policies: Default::default(),
+			}
+			.into(),
+			failure_mode: FailureMode::default(),
+			include_request_headers: Vec::new(),
+			include_request_body: None,
+			cache: Some(cache_cfg),
+			cache_store: default_cache_store(),
+			protocol: Protocol::Http {
+				path: None,
+				redirect: None,
+				body: None,
+				include_response_headers: Vec::new(),
+				add_request_headers: HashMap::new(),
+				metadata: HashMap::new(),
+			},
+		}
+		.with_configured_cache_store();
+
+		for (path, header_name) in [
+			("/v1/responses/seat-id", "x-gateway-seat-id"),
+			("/v1/responses/auth", "authorization"),
+			("/v1/responses/custom-excluded", "x-custom-pool-token"),
+		] {
+			let http_req = ::http::Request::builder()
+				.uri(format!("{path}/http"))
+				.body(http::Body::empty())
+				.unwrap();
+			let (key, _, _) = authz.lookup_cache(&http_req);
+			let mut headers = HeaderMap::new();
+			headers.insert(
+				HeaderName::from_bytes(header_name.as_bytes()).unwrap(),
+				HeaderValue::from_static("secret-value"),
+			);
+			authz.insert_cache(
+				key,
+				&http_req,
+				CachedPolicyResponse::Http(CachedHttpPolicyResponse::Allow {
+					headers,
+					dynamic_metadata: None,
+				}),
+			);
+			assert!(
+				matches!(
+					authz.lookup_cache(&http_req).1,
+					CacheLookup::Miss(CacheMissReason::NoEntry)
+				),
+				"http allow injecting {header_name} must not be cached"
+			);
+
+			let grpc_req = ::http::Request::builder()
+				.uri(format!("{path}/grpc"))
+				.body(http::Body::empty())
+				.unwrap();
+			let (key, _, _) = authz.lookup_cache(&grpc_req);
+			authz.insert_cache(
+				key,
+				&grpc_req,
+				CachedPolicyResponse::Grpc(cached_allow_with_headers(vec![grpc_header_option(
+					&header_name.to_ascii_uppercase(),
+					"secret-value",
+					HeaderAppendAction::OverwriteIfExistsOrAdd,
+				)])),
+			);
+			assert!(
+				matches!(
+					authz.lookup_cache(&grpc_req).1,
+					CacheLookup::Miss(CacheMissReason::NoEntry)
+				),
+				"grpc allow injecting {header_name} must not be cached"
+			);
+		}
+
+		// Request extension SubscriptionCacheExcludedHeaders prevents caching for both HTTP and gRPC.
+		let excluded_ext = SubscriptionCacheExcludedHeaders(Arc::new(vec![HeaderName::from_static(
+			"x-subscription-secret",
+		)]));
+		let mut sub_http_req = ::http::Request::builder()
+			.uri("/v1/responses/sub-ext/http")
+			.body(http::Body::empty())
+			.unwrap();
+		sub_http_req.extensions_mut().insert(excluded_ext.clone());
+		let (key, _, _) = authz.lookup_cache(&sub_http_req);
+		let mut sub_headers = HeaderMap::new();
+		sub_headers.insert(
+			HeaderName::from_static("x-subscription-secret"),
+			HeaderValue::from_static("Bearer sub-token"),
+		);
+		authz.insert_cache(
+			key,
+			&sub_http_req,
+			CachedPolicyResponse::Http(CachedHttpPolicyResponse::Allow {
+				headers: sub_headers,
+				dynamic_metadata: None,
+			}),
+		);
+		assert!(matches!(
+			authz.lookup_cache(&sub_http_req).1,
+			CacheLookup::Miss(CacheMissReason::NoEntry)
+		));
+
+		let mut sub_grpc_req = ::http::Request::builder()
+			.uri("/v1/responses/sub-ext/grpc")
+			.body(http::Body::empty())
+			.unwrap();
+		sub_grpc_req.extensions_mut().insert(excluded_ext);
+		let (key, _, _) = authz.lookup_cache(&sub_grpc_req);
+		authz.insert_cache(
+			key,
+			&sub_grpc_req,
+			CachedPolicyResponse::Grpc(cached_allow_with_headers(vec![grpc_header_option(
+				"X-Subscription-Secret",
+				"Bearer sub-token",
+				HeaderAppendAction::OverwriteIfExistsOrAdd,
+			)])),
+		);
+		assert!(matches!(
+			authz.lookup_cache(&sub_grpc_req).1,
+			CacheLookup::Miss(CacheMissReason::NoEntry)
+		));
 	}
 }

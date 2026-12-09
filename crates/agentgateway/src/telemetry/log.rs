@@ -879,19 +879,7 @@ impl DropOnLog {
 	) -> bool {
 		!log.upstream_responded
 			&& status.is_some()
-			&& matches!(
-				log.reason,
-				Some(
-					ProxyResponseReason::SubscriptionAuth
-						| ProxyResponseReason::RateLimit
-						| ProxyResponseReason::APIKeyAuth
-						| ProxyResponseReason::JwtAuth
-						| ProxyResponseReason::BasicAuth
-						| ProxyResponseReason::Oidc
-						| ProxyResponseReason::InvalidRequest
-						| ProxyResponseReason::Guardrail
-				)
-			)
+			&& !matches!(log.reason, Some(ProxyResponseReason::Authorization))
 	}
 
 	fn eviction_unhealthy(
@@ -3965,6 +3953,102 @@ mod tests {
 		drop(DropOnLog::from(log));
 		assert_eq!(info.consecutive_failures(), 1);
 		assert_eq!(info.times_ejected(), 0);
+	}
+
+	#[tokio::test]
+	async fn local_gateway_rejections_do_not_evict_except_authorization() {
+		let endpoints = crate::types::loadbalancer::EndpointSet::<()>::new_empty(1);
+		let expr = Arc::new(Expression::new_strict("response.code >= 400").unwrap());
+		let health_policy = Some(health::Policy {
+			unhealthy_expression: Some(expr.clone()),
+			eviction: Some(health::Eviction {
+				consecutive_failures: Some(1),
+				duration: Some(Duration::from_secs(30)),
+				..Default::default()
+			}),
+		});
+		let make_log = |reason: ProxyResponseReason,
+		                status: http::StatusCode,
+		                upstream_responded: bool,
+		                info: &Arc<crate::types::loadbalancer::EndpointInfo>| {
+			let mut log = test_request_log();
+			log.cel.cel_context.register_expression(expr.as_ref());
+			let mut resp = ::http::Response::builder()
+				.status(status)
+				.body(crate::http::Body::empty())
+				.unwrap();
+			crate::proxy::httpproxy::set_final_response_fields(&mut log, &reason, &mut resp);
+			log.upstream_responded = upstream_responded;
+			log.health_policy = health_policy.clone();
+			log.request_handle = Some(endpoints.start_request("ep".into(), info));
+			log
+		};
+
+		for (reason, status) in [
+			(
+				ProxyResponseReason::ExtAuth,
+				http::StatusCode::TOO_MANY_REQUESTS,
+			),
+			(ProxyResponseReason::ExtAuth, http::StatusCode::FORBIDDEN),
+			(
+				ProxyResponseReason::NoHealthyBackend,
+				http::StatusCode::SERVICE_UNAVAILABLE,
+			),
+			(
+				ProxyResponseReason::Internal,
+				http::StatusCode::SERVICE_UNAVAILABLE,
+			),
+			(
+				ProxyResponseReason::SubscriptionAuth,
+				http::StatusCode::SERVICE_UNAVAILABLE,
+			),
+			(
+				ProxyResponseReason::SubscriptionAuth,
+				http::StatusCode::UNAUTHORIZED,
+			),
+			(
+				ProxyResponseReason::InvalidRequest,
+				http::StatusCode::BAD_REQUEST,
+			),
+		] {
+			let info = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
+			let log = make_log(reason, status, false, &info);
+			drop(DropOnLog::from(log));
+			assert_eq!(
+				info.consecutive_failures(),
+				0,
+				"local {reason:?} ({status}) must not record failure"
+			);
+			assert_eq!(
+				info.times_ejected(),
+				0,
+				"local {reason:?} ({status}) must not evict"
+			);
+		}
+
+		// Local Authorization rejection still participates in health eviction for failover rules.
+		let authz_info = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
+		let authz_log = make_log(
+			ProxyResponseReason::Authorization,
+			http::StatusCode::FORBIDDEN,
+			false,
+			&authz_info,
+		);
+		drop(DropOnLog::from(authz_log));
+		assert_eq!(authz_info.consecutive_failures(), 1);
+		assert_eq!(authz_info.times_ejected(), 1);
+
+		// Upstream 503 still evaluates health and evicts.
+		let upstream_info = Arc::new(crate::types::loadbalancer::EndpointInfo::new());
+		let upstream_log = make_log(
+			ProxyResponseReason::Upstream,
+			http::StatusCode::SERVICE_UNAVAILABLE,
+			true,
+			&upstream_info,
+		);
+		drop(DropOnLog::from(upstream_log));
+		assert_eq!(upstream_info.consecutive_failures(), 1);
+		assert_eq!(upstream_info.times_ejected(), 1);
 	}
 
 	#[test]

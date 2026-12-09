@@ -574,41 +574,6 @@ impl BudgetPolicy {
 		}
 	}
 
-	/// Pre-checks matched budgets at the route stage before backend provider selection.
-	///
-	/// Any exceeded blocking `All` budget blocks immediately. When `can_use_seat` is `false`, any
-	/// exceeded blocking `Paid` budget also blocks immediately. When `can_use_seat` is `true`, the
-	/// route blocks early only if at least one blocking `Seat` budget and at least one blocking
-	/// `Paid` budget are both exceeded, ensuring neither seat nor failover vault requests can run.
-	pub fn check_route_preflight(
-		&self,
-		budgets: &MatchedBudgets,
-		can_use_seat: bool,
-	) -> anyhow::Result<Option<BudgetExceeded>> {
-		if let Some(exceeded) = self.check_all_modes(budgets)? {
-			return Ok(Some(exceeded));
-		}
-		let paid_exceeded = self.check_matching(budgets, |billing_mode| {
-			billing_mode == BudgetBillingMode::Paid
-		})?;
-		if !can_use_seat {
-			return Ok(paid_exceeded);
-		}
-		let seat_exceeded = self.check_matching(budgets, |billing_mode| {
-			billing_mode == BudgetBillingMode::Seat
-		})?;
-		Ok(match (seat_exceeded, paid_exceeded) {
-			(Some(seat), Some(paid)) => Some(BudgetExceeded {
-				retry_after: match (seat.retry_after, paid.retry_after) {
-					(Some(a), Some(b)) => Some(a.min(b)),
-					(Some(a), None) | (None, Some(a)) => Some(a),
-					(None, None) => None,
-				},
-			}),
-			_ => None,
-		})
-	}
-
 	/// Charges completed response cost or tokens to each in-memory counter and its pending database
 	/// delta whose billing mode matches the response credential mode. A counter is advanced first if
 	/// the request crossed a window boundary.
@@ -687,6 +652,48 @@ impl BudgetSettlement {
 	pub fn settle(self, response: &LLMContext) {
 		self.policy.settle(&self.budgets, response);
 	}
+}
+
+/// Pre-checks matched route budgets before backend provider selection.
+///
+/// When `can_use_seat` is `false`, any exceeded blocking `Paid` (or `All`) budget blocks
+/// immediately. When `can_use_seat` is `true`, the route blocks early only when both a
+/// `Paid`-matching and a `Seat`-matching blocking budget are exceeded (which is also true for any
+/// exceeded blocking `All` budget), returning the minimum `retry_after` across both.
+pub(crate) fn check_route_budgets_preflight(
+	budgets: &[BudgetSettlement],
+	can_use_seat: bool,
+) -> anyhow::Result<Option<BudgetExceeded>> {
+	let mut paid_exceeded: Option<BudgetExceeded> = None;
+	let mut seat_exceeded: Option<BudgetExceeded> = None;
+	for budget in budgets {
+		if let Some(exceeded) =
+			budget.check_for_mode(crate::llm::CredentialBillingMode::VaultedApiKey)?
+			&& paid_exceeded.is_none()
+		{
+			paid_exceeded = Some(exceeded);
+		}
+		if can_use_seat
+			&& let Some(exceeded) =
+				budget.check_for_mode(crate::llm::CredentialBillingMode::SeatPassthrough)?
+			&& seat_exceeded.is_none()
+		{
+			seat_exceeded = Some(exceeded);
+		}
+	}
+	if !can_use_seat {
+		return Ok(paid_exceeded);
+	}
+	Ok(match (seat_exceeded, paid_exceeded) {
+		(Some(seat), Some(paid)) => Some(BudgetExceeded {
+			retry_after: match (seat.retry_after, paid.retry_after) {
+				(Some(a), Some(b)) => Some(a.min(b)),
+				(Some(a), None) | (None, Some(a)) => Some(a),
+				(None, None) => None,
+			},
+		}),
+		_ => None,
+	})
 }
 
 impl crate::store::RequestPolicyTrait for BudgetPolicy {
@@ -1516,14 +1523,12 @@ CREATE TABLE budget_usage (
 
 		// Paid exceeded alone: non-seat route blocks immediately; seat-capable route allows seat attempt.
 		assert!(
-			policy
-				.check_route_preflight(&matched, false)
+			check_route_budgets_preflight(std::slice::from_ref(&settlement), false)
 				.unwrap()
 				.is_some()
 		);
 		assert!(
-			policy
-				.check_route_preflight(&matched, true)
+			check_route_budgets_preflight(std::slice::from_ref(&settlement), true)
 				.unwrap()
 				.is_none()
 		);
@@ -1543,8 +1548,7 @@ CREATE TABLE budget_usage (
 		settlement.settle_turn(&seat_ctx);
 
 		assert!(
-			policy
-				.check_route_preflight(&matched, true)
+			check_route_budgets_preflight(std::slice::from_ref(&settlement), true)
 				.unwrap()
 				.is_some()
 		);
@@ -1573,6 +1577,7 @@ CREATE TABLE budget_usage (
 			.values()
 			.find_map(|p| p.budgets.clone())
 			.expect("all matched");
+		let all_settlement = policy.settlement(all_matched);
 		let mut small_ctx = LLMContext::from_llm_info(
 			crate::llm::LLMInfo::new(
 				crate::llm::LLMRequest::default(),
@@ -1584,16 +1589,14 @@ CREATE TABLE budget_usage (
 			None,
 		);
 		small_ctx.credential_mode = Some(crate::llm::CredentialBillingMode::SeatPassthrough);
-		policy.settle(&all_matched, &small_ctx);
+		all_settlement.settle_turn(&small_ctx);
 		assert!(
-			policy
-				.check_route_preflight(&all_matched, false)
+			check_route_budgets_preflight(std::slice::from_ref(&all_settlement), false)
 				.unwrap()
 				.is_some()
 		);
 		assert!(
-			policy
-				.check_route_preflight(&all_matched, true)
+			check_route_budgets_preflight(std::slice::from_ref(&all_settlement), true)
 				.unwrap()
 				.is_some()
 		);
