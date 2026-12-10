@@ -182,10 +182,22 @@ struct EmitOutcome {
 	degraded: bool,
 }
 
-enum PolicyCloseState {
-	Open,
-	EmitCloseFrame { frame: Bytes, err: Error },
-	ReturnError(Error),
+/// Read-side lifecycle of a metered upstream stream. A policy close ends the stream cleanly
+/// (end-of-stream rather than an error) so a copy loop writes out and flushes everything it has
+/// already read, including the close frame, before returning. Leaving `Forwarding` (see
+/// `Parser::enter_policy_close`) cancels the session's client-to-upstream direction at once, even
+/// if the reader is too backed up to take the close frame yet.
+#[derive(Default)]
+enum ReadSideState {
+	/// Upstream bytes are read, metered and forwarded.
+	#[default]
+	Forwarding,
+	/// A policy close was decided at a frame boundary; these close-frame bytes are still owed to
+	/// the reader and are handed over across as many reads as the reader's buffers require.
+	/// Upstream is not read again.
+	DeliveringCloseFrame(Bytes),
+	/// The policy close is complete; every further read reports end-of-stream.
+	Closed,
 }
 
 struct Parser<IO> {
@@ -194,8 +206,7 @@ struct Parser<IO> {
 	log: AsyncLog<LLMInfo>,
 	input_format: Option<InputFormat>,
 	session_budgets: Option<WebSocketBudgetSession>,
-	close_state: PolicyCloseState,
-	policy_closed: bool,
+	read_side: ReadSideState,
 	cancel: Option<CancellationToken>,
 }
 
@@ -388,10 +399,15 @@ impl<IO> Parser<IO> {
 	}
 
 	fn policy_closed(&self) -> bool {
-		self.policy_closed
+		!matches!(self.read_side, ReadSideState::Forwarding)
 	}
 
-	fn trigger_cancel(&self) {
+	/// The only way `read_side` changes after construction: records the policy-close
+	/// state and cancels the session's client-to-upstream direction in the same step, so no client
+	/// bytes are forwarded once a close is decided, however long the close frame takes to deliver.
+	fn enter_policy_close(&mut self, state: ReadSideState) {
+		debug_assert!(!matches!(state, ReadSideState::Forwarding));
+		self.read_side = state;
 		if let Some(cancel) = &self.cancel {
 			cancel.cancel();
 		}
@@ -404,20 +420,15 @@ impl<IO> Parser<IO> {
 		session.settle_and_check_turn(turn_info)
 	}
 
-	fn emit_close_frame_or_error(
-		&mut self,
-		buf: &mut ReadBuf<'_>,
-		close_frame: Bytes,
-		err: Error,
-	) -> std::io::Result<()> {
-		self.policy_closed = true;
-		if buf.remaining() >= close_frame.len() {
-			buf.put_slice(&close_frame);
-			self.close_state = PolicyCloseState::ReturnError(err);
-			Ok(())
+	/// Hands over as many owed close-frame bytes as `buf` has room for, keeping the rest for the
+	/// next read. Once the last byte is handed over the read side is closed.
+	fn deliver_close_frame(&mut self, buf: &mut ReadBuf<'_>, mut owed: Bytes) {
+		let n = owed.len().min(buf.remaining());
+		buf.put_slice(&owed.split_to(n));
+		if owed.is_empty() {
+			self.enter_policy_close(ReadSideState::Closed);
 		} else {
-			self.trigger_cancel();
-			Err(err)
+			self.enter_policy_close(ReadSideState::DeliveringCloseFrame(owed));
 		}
 	}
 }
@@ -457,16 +468,17 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 		cx: &mut Context<'_>,
 		buf: &mut ReadBuf<'_>,
 	) -> Poll<std::io::Result<()>> {
-		match std::mem::replace(&mut self.close_state, PolicyCloseState::Open) {
-			PolicyCloseState::Open => {},
-			PolicyCloseState::EmitCloseFrame { frame, err } => {
-				return Poll::Ready(self.emit_close_frame_or_error(buf, frame, err));
+		match &self.read_side {
+			ReadSideState::Forwarding => {},
+			ReadSideState::DeliveringCloseFrame(owed) => {
+				// A zero-capacity read cannot make progress; leave the owed bytes for the next read.
+				if buf.remaining() > 0 {
+					let owed = owed.clone();
+					self.deliver_close_frame(buf, owed);
+				}
+				return Poll::Ready(Ok(()));
 			},
-			PolicyCloseState::ReturnError(err) => {
-				self.policy_closed = true;
-				self.trigger_cancel();
-				return Poll::Ready(Err(err));
-			},
+			ReadSideState::Closed => return Poll::Ready(Ok(())),
 		}
 		let orig = buf.filled().len();
 		ready!(Pin::new(&mut self.inner).poll_read(cx, buf)?);
@@ -500,17 +512,14 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 					if let Some(turn_info) = outcome.turn_info
 						&& let Err(err) = self.settle_and_check_turn(&turn_info)
 					{
-						self.policy_closed = true;
 						let close_frame = policy_violation_close_frame_bytes(&err.to_string());
 						if end_offset == 0 {
 							buf.set_filled(orig);
-							return Poll::Ready(self.emit_close_frame_or_error(buf, close_frame, err));
+							self.deliver_close_frame(buf, close_frame);
+							return Poll::Ready(Ok(()));
 						}
 						buf.set_filled(orig + end_offset);
-						self.close_state = PolicyCloseState::EmitCloseFrame {
-							frame: close_frame,
-							err,
-						};
+						self.enter_policy_close(ReadSideState::DeliveringCloseFrame(close_frame));
 						return Poll::Ready(Ok(()));
 					}
 					if valid_frame {
@@ -525,23 +534,22 @@ impl<IO: AsyncRead + Unpin + 'static> AsyncRead for Parser<IO> {
 			}
 		}
 		if metering_degraded && has_blocking {
-			self.policy_closed = true;
-			let err = Error::other("websocket metering degraded");
+			const REASON: &str = "websocket metering degraded";
 			if degraded_had_previous_bytes {
+				// Part of the unfinishable frame was already forwarded, so no frame-aligned close is
+				// possible: abort the stream with an error instead.
 				buf.set_filled(orig);
-				self.trigger_cancel();
-				return Poll::Ready(Err(err));
+				self.enter_policy_close(ReadSideState::Closed);
+				return Poll::Ready(Err(Error::other(REASON)));
 			}
-			let close_frame = policy_violation_close_frame_bytes(&err.to_string());
+			let close_frame = policy_violation_close_frame_bytes(REASON);
 			if last_valid_end_offset == 0 {
 				buf.set_filled(orig);
-				return Poll::Ready(self.emit_close_frame_or_error(buf, close_frame, err));
+				self.deliver_close_frame(buf, close_frame);
+				return Poll::Ready(Ok(()));
 			}
 			buf.set_filled(orig + last_valid_end_offset);
-			self.close_state = PolicyCloseState::EmitCloseFrame {
-				frame: close_frame,
-				err,
-			};
+			self.enter_policy_close(ReadSideState::DeliveringCloseFrame(close_frame));
 			return Poll::Ready(Ok(()));
 		}
 		Poll::Ready(Ok(()))
@@ -563,8 +571,7 @@ where
 		log,
 		input_format,
 		session_budgets: None,
-		close_state: PolicyCloseState::Open,
-		policy_closed: false,
+		read_side: ReadSideState::Forwarding,
 		cancel: None,
 	}
 }
@@ -587,8 +594,7 @@ where
 		log,
 		input_format: Some(input_format),
 		session_budgets,
-		close_state: PolicyCloseState::Open,
-		policy_closed: false,
+		read_side: ReadSideState::Forwarding,
 		cancel: None,
 	}
 }
@@ -615,8 +621,7 @@ pub async fn proxy_metered_websocket<C, S>(
 		log,
 		input_format: Some(input_format),
 		session_budgets,
-		close_state: PolicyCloseState::Open,
-		policy_closed: false,
+		read_side: ReadSideState::Forwarding,
 		cancel: Some(cancel.clone()),
 	};
 
@@ -1866,17 +1871,17 @@ mod tests {
 		let n3 = wrapped
 			.read(&mut buf)
 			.await
-			.expect("close frame precedes error");
+			.expect("close frame follows the triggering terminal frame");
 		assert_eq!(
 			&buf[..n3],
 			policy_violation_close_frame_bytes("budget exceeded").as_ref()
 		);
 
-		let err = wrapped
+		let n4 = wrapped
 			.read(&mut buf)
 			.await
-			.expect_err("mid-session budget exhaustion must close the socket with error");
-		assert!(err.to_string().contains("budget exceeded"), "{err}");
+			.expect("mid-session budget exhaustion ends the stream after the close frame");
+		assert_eq!(n4, 0, "no bytes may follow the close frame");
 
 		let info = log.take().expect("LLMInfo recorded");
 		assert_eq!(info.response.usage_lines.len(), 2);
@@ -1927,14 +1932,10 @@ mod tests {
 		let mut wrapped =
 			parser_for_session(client_io, log, 128, InputFormat::Responses, Some(session)).await;
 		let mut drained = Vec::new();
-		let err = wrapped
+		wrapped
 			.read_to_end(&mut drained)
 			.await
-			.expect_err("budgeted session must fail closed when metering is degraded");
-		assert!(
-			err.to_string().contains("websocket metering degraded"),
-			"{err}"
-		);
+			.expect("degraded metering must close with a close frame and end-of-stream");
 		assert_eq!(
 			drained,
 			policy_violation_close_frame_bytes("websocket metering degraded").as_ref()
@@ -1961,7 +1962,7 @@ mod tests {
 		assert_eq!(&encoded[2..4], &1008u16.to_be_bytes());
 		assert!(std::str::from_utf8(&encoded[4..]).is_ok());
 
-		// If the caller's ReadBuf is smaller than the close frame, poll_read returns the error directly.
+		// A ReadBuf smaller than the close frame receives it across several reads, then end-of-stream.
 		let (mut server_io, client_io) = tokio::io::duplex(8192);
 		let log = AsyncLog::default();
 		log.store(Some(LLMInfo::new(
@@ -2003,15 +2004,21 @@ mod tests {
 			Some(session),
 		)
 		.await;
+		let terminal_frame = encode_ws_text_frame(turn.to_string().as_bytes());
+		let mut delivered = Vec::new();
 		let mut tiny = [0u8; 4];
-		let err = loop {
-			match wrapped.read(&mut tiny).await {
-				Ok(0) => panic!("expected budget exceeded error before EOF"),
-				Ok(_) => continue,
-				Err(err) => break err,
+		loop {
+			let n = wrapped
+				.read(&mut tiny)
+				.await
+				.expect("policy close must end the stream, not fail it");
+			if n == 0 {
+				break;
 			}
-		};
-		assert!(err.to_string().contains("budget exceeded"), "{err}");
+			delivered.extend_from_slice(&tiny[..n]);
+		}
+		assert!(delivered.starts_with(terminal_frame.as_ref()));
+		assert_policy_violation_close_frame(&delivered[terminal_frame.len()..], "budget exceeded");
 	}
 
 	#[tokio::test]
@@ -2260,14 +2267,16 @@ mod tests {
 		.await;
 		let mut delivered = Vec::new();
 		let mut read_buf = [0u8; 1024];
-		let err = loop {
-			match wrapped.read(&mut read_buf).await {
-				Ok(0) => panic!("expected budget exceeded error after close frame"),
-				Ok(n) => delivered.extend_from_slice(&read_buf[..n]),
-				Err(err) => break err,
+		loop {
+			let n = wrapped
+				.read(&mut read_buf)
+				.await
+				.expect("policy close must end the stream after the close frame, not fail it");
+			if n == 0 {
+				break;
 			}
-		};
-		assert!(err.to_string().contains("budget exceeded"), "{err}");
+			delivered.extend_from_slice(&read_buf[..n]);
+		}
 		writer.await.unwrap();
 
 		let expected_close = policy_violation_close_frame_bytes("budget exceeded");
@@ -2625,14 +2634,10 @@ mod tests {
 		let mut wrapped =
 			parser_for_session(client_io, log, 128, InputFormat::Responses, Some(session)).await;
 		let mut drained = Vec::new();
-		let err = wrapped
+		wrapped
 			.read_to_end(&mut drained)
 			.await
-			.expect_err("must fail closed after delivering preceding valid frame and close frame");
-		assert!(
-			err.to_string().contains("websocket metering degraded"),
-			"{err}"
-		);
+			.expect("must end the stream after delivering preceding valid frame and close frame");
 		let expected_close = policy_violation_close_frame_bytes("websocket metering degraded");
 		assert_eq!(drained.len(), valid_delta.len() + expected_close.len());
 		assert!(drained.starts_with(valid_delta.as_ref()));
@@ -2640,5 +2645,410 @@ mod tests {
 			&drained[valid_delta.len()..],
 			"websocket metering degraded",
 		);
+	}
+
+	const BACKPRESSURE_TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+	fn padded_over_budget_terminal_event(
+		input_format: InputFormat,
+		padding_len: usize,
+	) -> serde_json::Value {
+		let padding = "p".repeat(padding_len);
+		let usage = serde_json::json!({
+			"input_tokens": 300,
+			"output_tokens": 100,
+			"total_tokens": 400
+		});
+		match input_format {
+			InputFormat::Responses => serde_json::json!({
+				"type": "response.completed",
+				"padding": padding,
+				"response": {
+					"id": "resp_backpressure",
+					"model": "gpt-5",
+					"usage": usage
+				}
+			}),
+			InputFormat::Realtime => serde_json::json!({
+				"type": "response.done",
+				"event_id": "evt_backpressure",
+				"padding": padding,
+				"response": {
+					"id": "resp_backpressure",
+					"object": "realtime.response",
+					"status": "completed",
+					"output": [],
+					"usage": usage
+				}
+			}),
+			_ => unreachable!(),
+		}
+	}
+
+	/// Drives `proxy_metered_websocket` with a client-facing pipe smaller than the over-budget
+	/// terminal event, so the upstream-to-client copy has unwritten bytes buffered when the parser
+	/// signals the policy close. The client must still receive the whole terminal event, then the
+	/// 1008 close frame, then end-of-stream, and the upstream side must see the session close.
+	async fn assert_policy_close_survives_backed_up_client_pipe(
+		input_format: InputFormat,
+		client_pipe_capacity: usize,
+		padding_len: usize,
+		client_read_delay: std::time::Duration,
+	) {
+		let (mut client_app, client_proxy) = tokio::io::duplex(client_pipe_capacity);
+		let (server_proxy, mut server_app) = tokio::io::duplex(64 * 1024);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-5"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			100,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let proxy_task = tokio::spawn(proxy_metered_websocket(
+			client_proxy,
+			server_proxy,
+			log,
+			64 * 1024,
+			input_format,
+			Some(session),
+		));
+
+		let terminal_frame = encode_ws_text_frame(
+			padded_over_budget_terminal_event(input_format, padding_len)
+				.to_string()
+				.as_bytes(),
+		);
+		assert!(
+			terminal_frame.len() > client_pipe_capacity,
+			"terminal event must not fit in the client pipe"
+		);
+		server_app.write_all(&terminal_frame).await.unwrap();
+
+		tokio::time::sleep(client_read_delay).await;
+		let mut delivered = Vec::new();
+		tokio::time::timeout(
+			BACKPRESSURE_TEST_DEADLINE,
+			client_app.read_to_end(&mut delivered),
+		)
+		.await
+		.expect("client must reach end-of-stream after the policy close")
+		.expect("client read must not fail");
+
+		let expected_close = policy_violation_close_frame_bytes("budget exceeded");
+		assert_eq!(
+			delivered.len(),
+			terminal_frame.len() + expected_close.len(),
+			"client must receive the whole terminal event and the close frame ({input_format:?}, pipe {client_pipe_capacity})"
+		);
+		let mut decoder = WsFrameAccumulator::new(64 * 1024);
+		decoder.push(&delivered);
+		let frames = decoder.drain_frames().unwrap();
+		assert_eq!(frames.len(), 2);
+		assert!(matches!(
+			&frames[0],
+			WsCompletedFrame::Text { raw, .. } if raw == &terminal_frame
+		));
+		match &frames[1] {
+			WsCompletedFrame::Other { raw } => {
+				assert_policy_violation_close_frame(raw, "budget exceeded");
+			},
+			WsCompletedFrame::Text { .. } => panic!("expected close frame after terminal event"),
+		}
+
+		let mut server_drain = Vec::new();
+		tokio::time::timeout(
+			BACKPRESSURE_TEST_DEADLINE,
+			server_app.read_to_end(&mut server_drain),
+		)
+		.await
+		.expect("upstream side must observe the session closing")
+		.unwrap();
+		assert!(server_drain.is_empty());
+
+		let post_close_write = client_app
+			.write_all(&encode_ws_text_frame_masked(
+				br#"{"type":"after_close"}"#,
+				[9, 8, 7, 6],
+			))
+			.await;
+		assert!(
+			post_close_write.is_err(),
+			"client writes must not be forwarded after the policy close"
+		);
+
+		tokio::time::timeout(BACKPRESSURE_TEST_DEADLINE, proxy_task)
+			.await
+			.expect("proxy must finish after the policy close")
+			.unwrap();
+
+		let status = policy.status(Some("ws-tenant")).unwrap();
+		assert_eq!(status.budgets[0].usage.used, "400");
+		assert!(status.budgets[0].usage.exceeded);
+	}
+
+	#[tokio::test]
+	async fn policy_close_delivers_terminal_event_and_close_frame_through_small_client_pipe() {
+		for input_format in [InputFormat::Responses, InputFormat::Realtime] {
+			assert_policy_close_survives_backed_up_client_pipe(
+				input_format,
+				256,
+				4 * 1024,
+				std::time::Duration::ZERO,
+			)
+			.await;
+		}
+	}
+
+	#[tokio::test]
+	async fn policy_close_delivers_terminal_event_and_close_frame_to_slow_reading_client() {
+		for input_format in [InputFormat::Responses, InputFormat::Realtime] {
+			assert_policy_close_survives_backed_up_client_pipe(
+				input_format,
+				4096,
+				6 * 1024,
+				std::time::Duration::from_millis(200),
+			)
+			.await;
+		}
+	}
+
+	#[tokio::test]
+	async fn parser_hands_close_frame_across_reads_smaller_than_the_frame_then_ends_stream() {
+		let (mut server_io, client_io) = tokio::io::duplex(16384);
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			100,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+		let terminal_frame = encode_ws_text_frame(
+			padded_over_budget_terminal_event(InputFormat::Responses, 64)
+				.to_string()
+				.as_bytes(),
+		);
+		server_io.write_all(&terminal_frame).await.unwrap();
+
+		let cancel = CancellationToken::new();
+		let mut parser = Parser {
+			inner: client_io,
+			frames: WsFrameAccumulator::new(64 * 1024),
+			log,
+			input_format: Some(InputFormat::Responses),
+			session_budgets: Some(session),
+			read_side: ReadSideState::Forwarding,
+			cancel: Some(cancel.clone()),
+		};
+
+		let mut event_buf = vec![0u8; 8192];
+		let n = tokio::time::timeout(BACKPRESSURE_TEST_DEADLINE, parser.read(&mut event_buf))
+			.await
+			.unwrap()
+			.expect("terminal event is delivered before the close");
+		assert_eq!(&event_buf[..n], terminal_frame.as_ref());
+		assert!(parser.policy_closed());
+		assert!(
+			cancel.is_cancelled(),
+			"client-to-upstream direction must be cancelled as soon as the close is decided"
+		);
+
+		let expected_close = policy_violation_close_frame_bytes("budget exceeded");
+		let mut close_bytes = Vec::new();
+		let mut small = [0u8; 3];
+		while close_bytes.len() < expected_close.len() {
+			let n = tokio::time::timeout(BACKPRESSURE_TEST_DEADLINE, parser.read(&mut small))
+				.await
+				.unwrap()
+				.expect("close frame must be handed over in pieces, not replaced by an error");
+			assert!(
+				n > 0,
+				"end-of-stream before the whole close frame was handed over"
+			);
+			close_bytes.extend_from_slice(&small[..n]);
+		}
+		assert_eq!(close_bytes, expected_close.as_ref());
+		assert_policy_violation_close_frame(&close_bytes, "budget exceeded");
+		assert!(parser.policy_closed());
+		assert!(cancel.is_cancelled());
+
+		for _ in 0..2 {
+			let n = tokio::time::timeout(BACKPRESSURE_TEST_DEADLINE, parser.read(&mut small))
+				.await
+				.expect("reads after the close frame must not wait on upstream")
+				.expect("reads after the close frame must end the stream, not fail");
+			assert_eq!(n, 0);
+		}
+	}
+
+	/// Size of the buffer `tokio::io::copy` reads into. When the read that decides a policy close
+	/// leaves fewer free bytes in it than the close frame needs, the copy's read-ahead takes only
+	/// part of the close frame and does not read again until the client drains the buffer.
+	const COPY_BUFFER_SIZE: usize = 8 * 1024;
+
+	/// Encodes an over-budget terminal event whose whole frame is exactly `frame_len` bytes.
+	fn over_budget_terminal_frame_of_len(input_format: InputFormat, frame_len: usize) -> Bytes {
+		let frame_len_with_padding = |padding_len: usize| {
+			encode_ws_text_frame(
+				padded_over_budget_terminal_event(input_format, padding_len)
+					.to_string()
+					.as_bytes(),
+			)
+		};
+		let base = 1024;
+		let base_len = frame_len_with_padding(base).len();
+		let frame = frame_len_with_padding(base + frame_len - base_len);
+		assert_eq!(frame.len(), frame_len);
+		frame
+	}
+
+	/// The client never reads while the policy close is decided, so the upstream-to-client copy is
+	/// stuck with its buffer full. A request the client writes afterwards must not reach the
+	/// upstream, and once the client starts reading it must still receive the whole terminal event
+	/// and the close frame.
+	async fn assert_policy_close_stops_client_requests_while_client_is_not_reading(
+		input_format: InputFormat,
+		terminal_frame_len: usize,
+	) {
+		let (mut client_app, client_proxy) = tokio::io::duplex(256);
+		let (server_proxy, mut server_app) = tokio::io::duplex(64 * 1024);
+
+		let log = AsyncLog::default();
+		log.store(Some(LLMInfo::new(
+			LLMRequest {
+				input_format,
+				cache_convention: crate::llm::CacheTokenConvention::InputIncludesCache,
+				request_model: crate::strng::literal!("gpt-5"),
+				streaming: true,
+				provider: crate::strng::literal!("openai"),
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+		let catalog = Arc::new(crate::llm::catalog::ModelCatalog::default());
+		let (_policy, session) = make_budget_session(
+			"Paid",
+			"Tokens",
+			100,
+			catalog,
+			crate::llm::CredentialBillingMode::VaultedApiKey,
+		)
+		.await;
+
+		let proxy_task = tokio::spawn(proxy_metered_websocket(
+			client_proxy,
+			server_proxy,
+			log,
+			64 * 1024,
+			input_format,
+			Some(session),
+		));
+
+		let terminal_frame = over_budget_terminal_frame_of_len(input_format, terminal_frame_len);
+		server_app.write_all(&terminal_frame).await.unwrap();
+
+		// Let the proxy read the terminal event and decide the close while the client is not reading.
+		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+		let request = encode_ws_text_frame_masked(br#"{"type":"response.create"}"#, [1, 2, 3, 4]);
+		tokio::time::timeout(BACKPRESSURE_TEST_DEADLINE, client_app.write_all(&request))
+			.await
+			.expect("client request write must not hang")
+			.expect("client request write");
+
+		let mut upstream_buf = vec![0u8; 1024];
+		let n = tokio::time::timeout(
+			BACKPRESSURE_TEST_DEADLINE,
+			server_app.read(&mut upstream_buf),
+		)
+		.await
+		.expect("upstream read must reach end-of-stream after the policy close")
+		.unwrap();
+		assert_eq!(
+			n,
+			0,
+			"client request reached the upstream after the policy close ({input_format:?}, terminal frame {terminal_frame_len} bytes, {} bytes free in the copy buffer)",
+			COPY_BUFFER_SIZE.saturating_sub(terminal_frame_len)
+		);
+
+		let mut delivered = Vec::new();
+		tokio::time::timeout(
+			BACKPRESSURE_TEST_DEADLINE,
+			client_app.read_to_end(&mut delivered),
+		)
+		.await
+		.expect("client must reach end-of-stream once it reads")
+		.expect("client read must not fail");
+		let expected_close = policy_violation_close_frame_bytes("budget exceeded");
+		assert_eq!(delivered.len(), terminal_frame.len() + expected_close.len());
+		let mut decoder = WsFrameAccumulator::new(64 * 1024);
+		decoder.push(&delivered);
+		let frames = decoder.drain_frames().unwrap();
+		assert_eq!(frames.len(), 2);
+		assert!(matches!(
+			&frames[0],
+			WsCompletedFrame::Text { raw, .. } if raw == &terminal_frame
+		));
+		match &frames[1] {
+			WsCompletedFrame::Other { raw } => {
+				assert_policy_violation_close_frame(raw, "budget exceeded");
+			},
+			WsCompletedFrame::Text { .. } => panic!("expected close frame after terminal event"),
+		}
+
+		tokio::time::timeout(BACKPRESSURE_TEST_DEADLINE, proxy_task)
+			.await
+			.expect("proxy must finish after the policy close")
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn policy_close_stops_forwarding_client_requests_while_client_is_not_reading() {
+		let close_frame_len = policy_violation_close_frame_bytes("budget exceeded").len();
+		let terminal_frame_lens = [
+			// Five bytes free in the copy buffer: only a sliver of the close frame is read ahead.
+			COPY_BUFFER_SIZE - 5,
+			// One byte short of room for the whole close frame.
+			COPY_BUFFER_SIZE - (close_frame_len - 1),
+			// Exactly enough room for the whole close frame.
+			COPY_BUFFER_SIZE - close_frame_len,
+			// Plenty of room.
+			6000,
+		];
+		for input_format in [InputFormat::Responses, InputFormat::Realtime] {
+			for terminal_frame_len in terminal_frame_lens {
+				assert_policy_close_stops_client_requests_while_client_is_not_reading(
+					input_format,
+					terminal_frame_len,
+				)
+				.await;
+			}
+		}
 	}
 }
