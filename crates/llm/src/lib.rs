@@ -11,6 +11,7 @@ define_schema_aliases!();
 pub mod anthropic;
 pub mod azure;
 pub mod bedrock;
+pub mod codex;
 pub mod conversion;
 pub mod copilot;
 pub mod custom;
@@ -180,6 +181,38 @@ pub enum RouteType {
 	Decisions,
 	/// TypeSafe /v1/systemone
 	SystemOne,
+}
+
+/// Billing mode classifying whether an upstream call used a vaulted API key or a subscription seat.
+#[apply(schema!)]
+#[derive(Copy, Default, PartialEq, Eq, Hash)]
+pub enum CredentialBillingMode {
+	#[default]
+	#[serde(rename = "vaulted_api_key")]
+	VaultedApiKey,
+	#[serde(rename = "seat_passthrough")]
+	SeatPassthrough,
+	#[serde(rename = "seat_pool")]
+	SeatPool,
+}
+
+impl CredentialBillingMode {
+	pub const fn as_str(self) -> &'static str {
+		match self {
+			Self::VaultedApiKey => "vaulted_api_key",
+			Self::SeatPassthrough => "seat_passthrough",
+			Self::SeatPool => "seat_pool",
+		}
+	}
+
+	pub fn from_header_value(value: &str) -> Option<Self> {
+		match value.trim().to_ascii_lowercase().as_str() {
+			"vaulted_api_key" => Some(Self::VaultedApiKey),
+			"seat_passthrough" => Some(Self::SeatPassthrough),
+			"seat_pool" => Some(Self::SeatPool),
+			_ => None,
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]

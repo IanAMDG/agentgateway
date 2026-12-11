@@ -1059,6 +1059,7 @@ function BudgetEditor(props: {
 				name: '',
 				limit: { unit: 'USD', amount: 0 },
 				window: { rolling: '30d' },
+				billingMode: 'Paid',
 				onBudgetExceeded: 'Audit'
 			}
 		]);
@@ -1095,6 +1096,7 @@ function BudgetEditor(props: {
 								<header className="api-key-budget-card-header">
 									<div className="api-key-budget-card-title">
 										<strong>{budget.name.trim() || 'Untitled budget'}</strong>
+										<Tag>{budget.billingMode ?? live?.billingMode ?? 'Paid'}</Tag>
 										{live?.usage.exceeded ? <Tag color="error">Exceeded</Tag> : null}
 									</div>
 									<div className="button-row compact">
@@ -1173,6 +1175,20 @@ function BudgetEditor(props: {
 														...budget,
 														limit: { ...budget.limit, unit }
 													})
+												}
+											/>
+										</FieldGroup>
+										<FieldGroup label="Billing mode" className="api-key-budget-form-wide">
+											<SegmentedControl
+												ariaLabel={`Budget ${index + 1} billing mode`}
+												value={budget.billingMode ?? 'Paid'}
+												options={[
+													{ value: 'Paid', label: 'Paid' },
+													{ value: 'Seat', label: 'Seat' },
+													{ value: 'All', label: 'All' }
+												]}
+												onChange={billingMode =>
+													updateBudget(index, { ...budget, billingMode })
 												}
 											/>
 										</FieldGroup>

@@ -31,13 +31,30 @@ pub struct HTTP {
 }
 
 impl HTTP {
+	/// The upstream HTTP version this request is pinned to regardless of the listener it arrived on.
+	/// Both the request version and the backend TLS ALPN offer are derived from it, so they agree.
+	///
+	/// The backend policy wins, then the service port's protocol (`version_override`). Without
+	/// either, a request carrying an HTTP/1.1 `Upgrade` (e.g. WebSocket) is pinned to HTTP/1.1,
+	/// since HTTP/2 cannot carry it. `None` leaves the choice to ALPN.
+	pub fn required_version(
+		&self,
+		req: &http::Request,
+		version_override: Option<::http::Version>,
+	) -> Option<::http::Version> {
+		self
+			.version
+			.or(version_override)
+			.or_else(|| http::is_http1_upgrade_request(req).then_some(::http::Version::HTTP_11))
+	}
+
 	pub fn apply(&self, req: &mut http::Request, version_override: Option<::http::Version>) {
 		if let Some(timeout) = self.request_timeout {
 			req.extensions_mut().insert(BackendRequestTimeout(timeout));
 		};
 		// Version override comes from a Service having a version specified. A policy is more specific
 		// so we use the policy first.
-		let set_version = match self.version.or(version_override) {
+		let set_version = match self.required_version(req, version_override) {
 			Some(v) => Some(v),
 			None => {
 				// There are a few cases here...
@@ -113,4 +130,72 @@ pub struct TCP {
 	)]
 	#[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
 	pub connect_timeout: Option<Duration>,
+}
+
+#[cfg(test)]
+mod tests {
+	use ::http::{Method, Version, header};
+
+	use super::HTTP;
+
+	fn request(method: Method, upgrade: bool) -> crate::http::Request {
+		let mut builder = ::http::Request::builder()
+			.method(method)
+			.uri("http://example.com/");
+		if upgrade {
+			builder = builder
+				.header(header::CONNECTION, "Upgrade")
+				.header(header::UPGRADE, "websocket");
+		}
+		builder.body(crate::http::Body::empty()).unwrap()
+	}
+
+	fn pinned(version: Option<Version>) -> HTTP {
+		HTTP {
+			version,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn upgrade_request_is_pinned_to_http1_when_nothing_is_configured() {
+		let req = request(Method::GET, true);
+		assert_eq!(
+			HTTP::default().required_version(&req, None),
+			Some(Version::HTTP_11)
+		);
+	}
+
+	#[test]
+	fn ordinary_request_leaves_version_to_alpn_when_nothing_is_configured() {
+		let req = request(Method::GET, false);
+		assert_eq!(HTTP::default().required_version(&req, None), None);
+	}
+
+	#[test]
+	fn configured_version_wins_over_upgrade() {
+		let req = request(Method::GET, true);
+		assert_eq!(
+			pinned(Some(Version::HTTP_2)).required_version(&req, None),
+			Some(Version::HTTP_2)
+		);
+		assert_eq!(
+			HTTP::default().required_version(&req, Some(Version::HTTP_2)),
+			Some(Version::HTTP_2)
+		);
+	}
+
+	#[test]
+	fn connect_is_not_treated_as_an_upgrade() {
+		let req = request(Method::CONNECT, true);
+		assert_eq!(HTTP::default().required_version(&req, None), None);
+	}
+
+	#[test]
+	fn apply_sends_upgrade_request_as_http1() {
+		let mut req = request(Method::GET, true);
+		*req.version_mut() = Version::HTTP_2;
+		HTTP::default().apply(&mut req, None);
+		assert_eq!(req.version(), Version::HTTP_11);
+	}
 }

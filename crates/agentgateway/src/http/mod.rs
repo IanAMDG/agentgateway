@@ -48,6 +48,8 @@ pub(crate) fn mark_sensitive_headers(req: &mut Request, configured: &[HeaderName
 	for (name, value) in req.headers_mut() {
 		if name == header::AUTHORIZATION
 			|| name == header::PROXY_AUTHORIZATION
+			|| name == auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR
+			|| name == auth::DEFAULT_GATEWAY_KEY_HEADER_STR
 			|| configured.contains(name)
 		{
 			value.set_sensitive(true)
@@ -937,6 +939,19 @@ pub fn is_grpc_request<B>(req: &::http::Request<B>) -> bool {
 	!req.uri().path().is_empty() && is_grpc_content_type(req.headers())
 }
 
+/// Whether the request asks the upstream to switch protocols with an HTTP/1.1 `Upgrade`, such as
+/// a WebSocket handshake. HTTP/2 cannot carry this (it drops `Connection` and `Upgrade`), so such a
+/// request must reach the upstream over HTTP/1.1. CONNECT is not an upgrade in this sense.
+pub fn is_http1_upgrade_request<B>(req: &::http::Request<B>) -> bool {
+	use ::headers::HeaderMapExt;
+	req.method() != ::http::Method::CONNECT
+		&& req.headers().contains_key(::http::header::UPGRADE)
+		&& req
+			.headers()
+			.typed_get::<::headers::Connection>()
+			.is_some_and(|c| c.contains(::http::header::UPGRADE))
+}
+
 pub fn is_grpc_content_type(headers: &HeaderMap) -> bool {
 	let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
 		return false;
@@ -1191,5 +1206,29 @@ mod tests {
 
 			assert!(!is_grpc_request(&req), "{content_type}");
 		}
+	}
+
+	#[test]
+	fn mark_sensitive_headers_redacts_subscription_and_gateway_key_by_default() {
+		let mut req = ::http::Request::builder()
+			.uri("http://example.com")
+			.header(header::AUTHORIZATION, "Bearer auth-secret")
+			.header(header::PROXY_AUTHORIZATION, "Basic proxy-secret")
+			.header(
+				auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+				"Bearer oauth-secret",
+			)
+			.header(auth::DEFAULT_GATEWAY_KEY_HEADER_STR, "gw-secret")
+			.header("x-other", "public-value")
+			.body(Body::empty())
+			.unwrap();
+
+		mark_sensitive_headers(&mut req, &[]);
+
+		assert!(req.headers()[header::AUTHORIZATION].is_sensitive());
+		assert!(req.headers()[header::PROXY_AUTHORIZATION].is_sensitive());
+		assert!(req.headers()[auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR].is_sensitive());
+		assert!(req.headers()[auth::DEFAULT_GATEWAY_KEY_HEADER_STR].is_sensitive());
+		assert!(!req.headers()["x-other"].is_sensitive());
 	}
 }

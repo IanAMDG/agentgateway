@@ -106,6 +106,21 @@ impl<'a> From<&'a RouteTarget> for RouteTargetRef<'a> {
 	}
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct SubscriptionHeaderRegistry {
+	/// True if any `subscriptionPassthrough` policy exists anywhere in the store
+	/// (backends, AI providers, targeted policies, HTTP route backendRefs, or model routes).
+	pub has_any: bool,
+	/// Cross-backend credential headers to strip on non-subscription AI attempts when
+	/// `has_any` is true: the 5 defaults plus configured `source_header` (EXCLUDING
+	/// `authorization`), `strip_gateway_headers`, `pool_mode_header`, and `seat_id_header`.
+	/// Deliberately excludes `passthrough_headers` and `authorization`.
+	pub cross_backend_ai_strip_headers: Arc<Vec<::http::HeaderName>>,
+	/// Configured `source_header`, `pool_mode_header`, and `seat_id_header` names across
+	/// the entire store, for `ext_authz` cache exclusion at gateway, route, and backend stages.
+	pub cache_excluded_headers: Arc<Vec<::http::HeaderName>>,
+}
+
 #[derive(Debug)]
 pub struct Store {
 	ipv6_enabled: bool,
@@ -124,6 +139,9 @@ pub struct Store {
 	listeners: HashMap<BindKey, Arc<ListenerSet>>,
 	http_routes: HbHashMap<RouteTarget, Arc<RouteSet>>,
 	tcp_routes: HbHashMap<RouteTarget, Arc<TCPRouteSet>>,
+	subscription_registry: Arc<SubscriptionHeaderRegistry>,
+	router_subscription_caps:
+		HashMap<BackendKey, Arc<(bool, Vec<crate::http::auth::SubscriptionPassthroughAuth>)>>,
 	listener_change_tx: watch::Sender<u64>,
 	listener_change_rx: watch::Receiver<u64>,
 
@@ -514,6 +532,7 @@ pub struct LLMRequestPolicies {
 	pub local_rate_limit: Option<Arc<http::localratelimit::RateLimits>>,
 	pub remote_rate_limit: Option<Arc<http::remoteratelimit::RemoteRateLimit>>,
 	pub llm: Option<Arc<llm::Policy>>,
+	pub has_llm_authorization: bool,
 }
 
 impl LLMRequestPolicies {
@@ -528,7 +547,14 @@ impl LLMRequestPolicies {
 			return Arc::new(route_policies);
 		};
 
-		route_policies.llm = Some(Self::merge_llm_policies(&be, &re));
+		let mut merged = Self::merge_llm_policies(&be, &re);
+		let route_override = re
+			.allow_responses_websocket
+			.or(be.allow_responses_websocket);
+		if merged.allow_responses_websocket != route_override {
+			Arc::make_mut(&mut merged).allow_responses_websocket = route_override;
+		}
+		route_policies.llm = Some(merged);
 		Arc::new(route_policies)
 	}
 
@@ -585,6 +611,9 @@ impl LLMRequestPolicies {
 			} else {
 				preferred.routes.clone()
 			},
+			allow_responses_websocket: preferred
+				.allow_responses_websocket
+				.or(fallback.allow_responses_websocket),
 		})
 	}
 }
@@ -697,6 +726,8 @@ impl Store {
 			listeners: Default::default(),
 			http_routes: Default::default(),
 			tcp_routes: Default::default(),
+			subscription_registry: Arc::new(SubscriptionHeaderRegistry::default()),
+			router_subscription_caps: Default::default(),
 			listener_change_tx,
 			listener_change_rx,
 			tx,
@@ -758,12 +789,17 @@ impl Store {
 		}) || old.iter().any(|listener| !new.contains(&listener.key))
 	}
 
-	fn insert_http_route_target(&mut self, target: RouteTarget, route: Route) {
+	fn insert_http_route_target_raw(&mut self, target: RouteTarget, route: Route) {
 		let routes = self
 			.http_routes
 			.entry(target)
 			.or_insert_with(|| Arc::new(RouteSet::default()));
 		Arc::make_mut(routes).insert(route);
+	}
+
+	fn insert_http_route_target(&mut self, target: RouteTarget, route: Route) {
+		self.insert_http_route_target_raw(target, route);
+		self.rebuild_subscription_registry();
 	}
 
 	fn model_router_backend_name(listener: &ListenerKey) -> Strng {
@@ -778,7 +814,7 @@ impl Store {
 		strng::format!("llm:request:{listener}")
 	}
 
-	fn rebuild_model_router(&mut self, listener: &ListenerKey, router_key: &str) {
+	fn rebuild_model_router_raw(&mut self, listener: &ListenerKey, router_key: &str) {
 		let implicit_route = router_key.is_empty();
 		let (backend_name, backend_key) = if implicit_route {
 			(
@@ -792,9 +828,9 @@ impl Store {
 			)
 		};
 		if implicit_route {
-			self.remove_http_route(&Self::model_router_route_key(listener));
+			self.remove_http_route_raw(&Self::model_router_route_key(listener));
 		}
-		self.remove_backend(backend_key.clone());
+		self.remove_backend_raw(backend_key.clone());
 		if !implicit_route
 			&& !self
 				.model_routers
@@ -831,7 +867,7 @@ impl Store {
 			return;
 		}
 
-		self.insert_backend(
+		self.insert_backend_raw(
 			backend_key.clone(),
 			BackendWithPolicies {
 				backend: Backend::LLMRouter(
@@ -847,7 +883,7 @@ impl Store {
 		if !implicit_route {
 			return;
 		}
-		self.insert_http_route_target(
+		self.insert_http_route_target_raw(
 			RouteTarget::Listener(listener.clone()),
 			Route {
 				key: Self::model_router_route_key(listener),
@@ -1658,6 +1694,174 @@ impl Store {
 		self.backends.get(r).cloned()
 	}
 
+	/// Returns the cached store-wide subscription passthrough header registry in O(1).
+	pub fn subscription_registry(&self) -> Arc<SubscriptionHeaderRegistry> {
+		Arc::clone(&self.subscription_registry)
+	}
+
+	/// Returns the cached subscription capabilities for a `Backend::LLMRouter` key in O(1).
+	pub fn router_subscription_capabilities(
+		&self,
+		key: &BackendKey,
+	) -> Option<Arc<(bool, Vec<crate::http::auth::SubscriptionPassthroughAuth>)>> {
+		self.router_subscription_caps.get(key).cloned()
+	}
+
+	fn push_subscription_policy(
+		configs: &mut Vec<crate::http::auth::SubscriptionPassthroughAuth>,
+		pol: &BackendTrafficPolicy,
+	) {
+		if let BackendTrafficPolicy::BackendAuth(auth) = pol
+			&& let Some(crate::http::auth::BackendAuthKind::SubscriptionPassthrough(cfg)) =
+				auth.kind.as_ref()
+		{
+			configs.push((**cfg).clone());
+		}
+	}
+
+	fn rebuild_subscription_registry(&mut self) {
+		let mut configs = Vec::new();
+		let mut routers = Vec::new();
+
+		for (key, bwp) in &self.backends {
+			for pol in &bwp.inline_policies {
+				Self::push_subscription_policy(&mut configs, pol);
+			}
+			match &bwp.backend {
+				Backend::AI(_, ai) => {
+					ai.providers.any(|provider| {
+						for pol in &provider.inline_policies {
+							Self::push_subscription_policy(&mut configs, pol);
+						}
+						false
+					});
+				},
+				Backend::LLMRouter(_, router) => {
+					let parent_backend_auth = self
+						.backend_policies(bwp.backend.target_ref(), &[&bwp.inline_policies], None)
+						.backend_auth;
+					routers.push((key.clone(), Arc::clone(router), parent_backend_auth));
+				},
+				_ => {},
+			}
+		}
+
+		for tp in self.policies_by_key.values() {
+			if let Some(pol) = tp.policy.as_backend() {
+				Self::push_subscription_policy(&mut configs, pol);
+			}
+		}
+
+		for route_set in self.http_routes.values() {
+			for route in route_set.iter() {
+				for backend_ref in &route.backends {
+					for pol in &backend_ref.inline_policies {
+						Self::push_subscription_policy(&mut configs, pol);
+					}
+				}
+				if let Some(router) = &route.llm_router {
+					let (_, router_configs) = router.subscription_capabilities_with_parent(self, None);
+					configs.extend(router_configs);
+				}
+			}
+		}
+
+		for (_, model_route) in self.model_routes.values() {
+			match &model_route.kind {
+				agent::ModelRouteKind::Concrete(model) => {
+					for pol in &model.backend.inline_policies {
+						Self::push_subscription_policy(&mut configs, pol);
+					}
+					for pol in &model.backend_policies {
+						Self::push_subscription_policy(&mut configs, pol);
+					}
+				},
+				agent::ModelRouteKind::Virtual(virtual_model) => {
+					if let crate::llm::model_router::VirtualModelRouting::Failover { backend, .. } =
+						&virtual_model.routing
+					{
+						for pol in &backend.inline_policies {
+							Self::push_subscription_policy(&mut configs, pol);
+						}
+					}
+				},
+			}
+		}
+
+		let mut computed_router_caps = Vec::with_capacity(routers.len());
+		for (key, router, parent_backend_auth) in routers {
+			let caps = router.subscription_capabilities_with_parent(self, parent_backend_auth.as_ref());
+			configs.extend(caps.1.iter().cloned());
+			computed_router_caps.push((key, Arc::new(caps)));
+		}
+
+		self.router_subscription_caps.clear();
+		for (key, caps) in computed_router_caps {
+			self.router_subscription_caps.insert(key, caps);
+		}
+
+		if configs.is_empty() {
+			self.subscription_registry = Arc::new(SubscriptionHeaderRegistry::default());
+			return;
+		}
+
+		let mut cross_backend_ai_strip_headers = Vec::new();
+		let push_unique = |headers: &mut Vec<::http::HeaderName>, name: ::http::HeaderName| {
+			if !headers.contains(&name) {
+				headers.push(name);
+			}
+		};
+		let push_strip = |headers: &mut Vec<::http::HeaderName>, name: ::http::HeaderName| {
+			if name != ::http::header::AUTHORIZATION {
+				push_unique(headers, name);
+			}
+		};
+
+		for default in [
+			crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+			crate::http::auth::DEFAULT_GATEWAY_KEY_HEADER_STR,
+			crate::llm::codex::ACCOUNT_ID_HEADER_STR,
+			crate::http::auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			crate::http::auth::DEFAULT_SEAT_ID_HEADER_STR,
+		] {
+			push_strip(
+				&mut cross_backend_ai_strip_headers,
+				::http::HeaderName::from_static(default),
+			);
+		}
+
+		let mut cache_excluded_headers = Vec::new();
+		for cfg in configs {
+			push_strip(
+				&mut cross_backend_ai_strip_headers,
+				cfg.source_header.clone(),
+			);
+			push_unique(&mut cache_excluded_headers, cfg.source_header);
+			for h in cfg.strip_gateway_headers {
+				push_strip(&mut cross_backend_ai_strip_headers, h);
+			}
+			if let Some(h) = cfg.pool_mode_header {
+				push_strip(&mut cross_backend_ai_strip_headers, h.clone());
+				push_unique(&mut cache_excluded_headers, h);
+			}
+			if let Some(h) = cfg.seat_id_header {
+				push_strip(&mut cross_backend_ai_strip_headers, h.clone());
+				push_unique(&mut cache_excluded_headers, h);
+			}
+		}
+
+		self.subscription_registry = Arc::new(SubscriptionHeaderRegistry {
+			has_any: true,
+			cross_backend_ai_strip_headers: Arc::new(cross_backend_ai_strip_headers),
+			cache_excluded_headers: Arc::new(cache_excluded_headers),
+		});
+	}
+
+	fn remove_bind_raw(&mut self, bind: BindKey) {
+		self.binds.remove(&bind);
+		let _ = self.tx.send(BindEvent::Remove(bind));
+	}
+
 	#[instrument(
         level = Level::INFO,
         name="remove_bind",
@@ -1665,16 +1869,11 @@ impl Store {
         fields(bind),
     )]
 	pub fn remove_bind(&mut self, bind: BindKey) {
-		self.binds.remove(&bind);
-		let _ = self.tx.send(BindEvent::Remove(bind));
+		self.remove_bind_raw(bind);
+		self.rebuild_subscription_registry();
 	}
-	#[instrument(
-        level = Level::INFO,
-        name="remove_policy",
-        skip_all,
-        fields(bind),
-    )]
-	pub fn remove_policy(&mut self, pol: PolicyKey) {
+
+	fn remove_policy_raw(&mut self, pol: PolicyKey) {
 		if let Some(old) = self.policies_by_key.remove(&pol)
 			&& let Some(o) = self.policies_by_target.get_mut(&old.target)
 		{
@@ -1684,6 +1883,22 @@ impl Store {
 			}
 		}
 	}
+
+	#[instrument(
+        level = Level::INFO,
+        name="remove_policy",
+        skip_all,
+        fields(bind),
+    )]
+	pub fn remove_policy(&mut self, pol: PolicyKey) {
+		self.remove_policy_raw(pol);
+		self.rebuild_subscription_registry();
+	}
+
+	fn remove_backend_raw(&mut self, backend: BackendKey) {
+		self.backends.remove(&backend);
+	}
+
 	#[instrument(
         level = Level::INFO,
         name="remove_backend",
@@ -1691,7 +1906,8 @@ impl Store {
         fields(bind),
     )]
 	pub fn remove_backend(&mut self, backend: BackendKey) {
-		self.backends.remove(&backend);
+		self.remove_backend_raw(backend);
+		self.rebuild_subscription_registry();
 	}
 
 	#[instrument(
@@ -1712,10 +1928,16 @@ impl Store {
 		if serving_listener_changed {
 			self.notify_listener_changed();
 		}
+		self.rebuild_subscription_registry();
+	}
+
+	fn remove_route_group_raw(&mut self, rg: RouteGroupKey) {
+		self.http_routes.remove(&Self::route_group_target_ref(&rg));
 	}
 
 	pub fn remove_route_group(&mut self, rg: RouteGroupKey) {
-		self.http_routes.remove(&Self::route_group_target_ref(&rg));
+		self.remove_route_group_raw(rg);
+		self.rebuild_subscription_registry();
 	}
 
 	pub fn lookup_route_group(&self, route: &RouteGroupKey) -> Option<Arc<RouteSet>> {
@@ -1725,7 +1947,7 @@ impl Store {
 			.cloned()
 	}
 
-	fn remove_http_route(&mut self, route_key: &RouteKey) -> bool {
+	fn remove_http_route_raw(&mut self, route_key: &RouteKey) -> bool {
 		let mut found = false;
 		self.http_routes.retain(|_target, route_set| {
 			if route_set.contains(route_key) {
@@ -1734,6 +1956,12 @@ impl Store {
 			}
 			!route_set.is_empty()
 		});
+		found
+	}
+
+	fn remove_http_route(&mut self, route_key: &RouteKey) -> bool {
+		let found = self.remove_http_route_raw(route_key);
+		self.rebuild_subscription_registry();
 		found
 	}
 
@@ -1767,6 +1995,14 @@ impl Store {
     )]
 	pub fn remove_tcp_route(&mut self, tcp_route: RouteKey) {
 		self.remove_tcp_route_from_targets(&tcp_route);
+		self.rebuild_subscription_registry();
+	}
+
+	fn remove_model_route_raw(&mut self, model_route: RouteKey) {
+		let Some((listener, route)) = self.model_routes.remove(&model_route) else {
+			return;
+		};
+		self.rebuild_model_router_raw(&listener, &route.router_key);
 	}
 
 	#[instrument(
@@ -1776,26 +2012,23 @@ impl Store {
         fields(model_route),
     )]
 	pub fn remove_model_route(&mut self, model_route: RouteKey) {
-		let Some((listener, route)) = self.model_routes.remove(&model_route) else {
-			return;
-		};
-		self.rebuild_model_router(&listener, &route.router_key);
+		self.remove_model_route_raw(model_route);
+		self.rebuild_subscription_registry();
 	}
 
-	pub fn remove_model_router(&mut self, model_router: RouteKey) {
+	fn remove_model_router_raw(&mut self, model_router: RouteKey) {
 		let Some(router_key) = self.model_routers.remove(&model_router) else {
 			return;
 		};
-		self.rebuild_model_router(&strng::EMPTY, &router_key);
+		self.rebuild_model_router_raw(&strng::EMPTY, &router_key);
 	}
 
-	#[instrument(
-        level = Level::INFO,
-        name="insert_bind",
-        skip_all,
-        fields(bind=%bind.key),
-    )]
-	pub fn insert_bind(&mut self, bind: Bind) {
+	pub fn remove_model_router(&mut self, model_router: RouteKey) {
+		self.remove_model_router_raw(model_router);
+		self.rebuild_subscription_registry();
+	}
+
+	fn insert_bind_raw(&mut self, bind: Bind) {
 		let key = bind.key.clone();
 		self.listeners.entry(key.clone()).or_default();
 		// XDS-delivered binds must not crash the proxy on a bind failure: a bad dynamic config
@@ -1806,7 +2039,18 @@ impl Store {
 		}
 	}
 
-	pub fn insert_backend(&mut self, key: BackendKey, b: BackendWithPolicies) {
+	#[instrument(
+        level = Level::INFO,
+        name="insert_bind",
+        skip_all,
+        fields(bind=%bind.key),
+    )]
+	pub fn insert_bind(&mut self, bind: Bind) {
+		self.insert_bind_raw(bind);
+		self.rebuild_subscription_registry();
+	}
+
+	fn insert_backend_raw(&mut self, key: BackendKey, b: BackendWithPolicies) {
 		if let Backend::AI(_, t) = &b.backend
 			&& t.providers.any(|p| p.tokenize)
 		{
@@ -1816,7 +2060,12 @@ impl Store {
 		self.backends.insert(key, arc);
 	}
 
-	pub fn insert_policy(&mut self, pol: TargetedPolicy) {
+	pub fn insert_backend(&mut self, key: BackendKey, b: BackendWithPolicies) {
+		self.insert_backend_raw(key, b);
+		self.rebuild_subscription_registry();
+	}
+
+	fn insert_policy_raw(&mut self, pol: TargetedPolicy) {
 		let pol = Arc::new(pol);
 		if let Some(old) = self.policies_by_key.insert(pol.key.clone(), pol.clone()) {
 			// Remove the old target. We may add it back, though.
@@ -1834,7 +2083,12 @@ impl Store {
 			.insert(pol.key.clone());
 	}
 
-	pub fn insert_listener(&mut self, lis: Listener, bind_name: BindKey) {
+	pub fn insert_policy(&mut self, pol: TargetedPolicy) {
+		self.insert_policy_raw(pol);
+		self.rebuild_subscription_registry();
+	}
+
+	fn insert_listener_raw(&mut self, lis: Listener, bind_name: BindKey) {
 		debug!(listener=%lis.key,bind=%bind_name, "insert listener");
 		let listener_key = lis.key.clone();
 		let binds = &self.binds;
@@ -1862,6 +2116,11 @@ impl Store {
 		}
 	}
 
+	pub fn insert_listener(&mut self, lis: Listener, bind_name: BindKey) {
+		self.insert_listener_raw(lis, bind_name);
+		self.rebuild_subscription_registry();
+	}
+
 	pub fn insert_route_into_group(&mut self, r: Route, ln: RouteGroupKey) {
 		debug!(group=%ln, route=%r.key, "insert route");
 		self.insert_http_route_target(RouteTarget::RouteGroup(ln), r);
@@ -1872,7 +2131,7 @@ impl Store {
 		self.insert_http_route_target(RouteTarget::Listener(ln), r);
 	}
 
-	pub fn insert_model_route(&mut self, r: agent::ModelRoute, ln: ListenerKey) {
+	fn insert_model_route_raw(&mut self, r: agent::ModelRoute, ln: ListenerKey) {
 		debug!(listener=%ln, model_route=%r.key, "insert model route");
 		let router_key = r.router_key.clone();
 		let old_scope = self
@@ -1882,24 +2141,35 @@ impl Store {
 		if let Some((old_listener, old_router_key)) = old_scope
 			&& (old_listener != ln || old_router_key != router_key)
 		{
-			self.rebuild_model_router(&old_listener, &old_router_key);
+			self.rebuild_model_router_raw(&old_listener, &old_router_key);
 		}
-		self.rebuild_model_router(&ln, &router_key);
+		self.rebuild_model_router_raw(&ln, &router_key);
 	}
 
-	pub fn insert_model_router(&mut self, key: RouteKey, router_key: BackendKey) {
+	pub fn insert_model_route(&mut self, r: agent::ModelRoute, ln: ListenerKey) {
+		self.insert_model_route_raw(r, ln);
+		self.rebuild_subscription_registry();
+	}
+
+	fn insert_model_router_raw(&mut self, key: RouteKey, router_key: BackendKey) {
 		let old = self.model_routers.insert(key, router_key.clone());
 		if let Some(old_router_key) = old
 			&& old_router_key != router_key
 		{
-			self.rebuild_model_router(&strng::EMPTY, &old_router_key);
+			self.rebuild_model_router_raw(&strng::EMPTY, &old_router_key);
 		}
-		self.rebuild_model_router(&strng::EMPTY, &router_key);
+		self.rebuild_model_router_raw(&strng::EMPTY, &router_key);
+	}
+
+	pub fn insert_model_router(&mut self, key: RouteKey, router_key: BackendKey) {
+		self.insert_model_router_raw(key, router_key);
+		self.rebuild_subscription_registry();
 	}
 
 	pub fn insert_tcp_route(&mut self, r: TCPRoute, ln: ListenerKey) {
 		debug!(listener=%ln,route=%r.key, "insert tcp route");
 		self.insert_tcp_route_target(RouteTarget::Listener(ln), r);
+		self.rebuild_subscription_registry();
 	}
 
 	pub fn insert_service_route(&mut self, r: Route, service_key: NamespacedHostname) {
@@ -1910,6 +2180,7 @@ impl Store {
 	pub fn insert_service_tcp_route(&mut self, r: TCPRoute, service_key: NamespacedHostname) {
 		debug!(service=%service_key, route=%r.key, "insert service tcp route");
 		self.insert_tcp_route_target(RouteTarget::Service(service_key), r);
+		self.rebuild_subscription_registry();
 	}
 
 	pub fn get_service_routes(&self, key: &NamespacedHostname) -> Option<Arc<RouteSet>> {
@@ -1923,25 +2194,41 @@ impl Store {
 		self.tcp_routes.get(&Self::service_target_ref(key)).cloned()
 	}
 
-	fn remove_resource(&mut self, res: &Strng) {
+	fn remove_resource_raw(&mut self, res: &Strng) {
 		trace!("removing res {res}...");
 		let Some(old) = self.resources.remove(res) else {
 			debug!("unknown resource name {res}");
 			return;
 		};
 		match old {
-			ResourceKind::Policy(n) => self.remove_policy(n),
-			ResourceKind::Bind(n) => self.remove_bind(n),
-			ResourceKind::Route(n) => self.remove_route(n),
-			ResourceKind::TcpRoute(n) => self.remove_tcp_route(n),
-			ResourceKind::ModelRoute(n) => self.remove_model_route(n),
-			ResourceKind::ModelRouter(n) => self.remove_model_router(n),
-			ResourceKind::Listener(n) => self.remove_listener(n),
-			ResourceKind::Backend(n) => self.remove_backend(n),
+			ResourceKind::Policy(n) => self.remove_policy_raw(n),
+			ResourceKind::Bind(n) => self.remove_bind_raw(n),
+			ResourceKind::Route(n) => {
+				self.remove_http_route_raw(&n);
+			},
+			ResourceKind::TcpRoute(n) => {
+				self.remove_tcp_route_from_targets(&n);
+			},
+			ResourceKind::ModelRoute(n) => self.remove_model_route_raw(n),
+			ResourceKind::ModelRouter(n) => self.remove_model_router_raw(n),
+			ResourceKind::Listener(n) => {
+				let binds = &self.binds;
+				let mut serving_listener_changed = false;
+				self.listeners.retain(|bind_key, listeners| {
+					if Arc::make_mut(listeners).remove(&n).is_some() && binds.contains_key(bind_key) {
+						serving_listener_changed = true;
+					}
+					!listeners.inner.is_empty()
+				});
+				if serving_listener_changed {
+					self.notify_listener_changed();
+				}
+			},
+			ResourceKind::Backend(n) => self.remove_backend_raw(n),
 		}
 	}
 
-	fn insert_xds(
+	fn insert_xds_raw(
 		&mut self,
 		name: Strng,
 		res: ADPResource,
@@ -1953,31 +2240,31 @@ impl Store {
 				self
 					.resources
 					.insert(name, ResourceKind::Bind(strng::new(&w.key)));
-				self.insert_xds_bind(w, diagnostics)
+				self.insert_xds_bind_raw(w, diagnostics)
 			},
 			Some(XdsKind::Listener(w)) => {
 				self
 					.resources
 					.insert(name, ResourceKind::Listener(strng::new(&w.key)));
-				self.insert_xds_listener(w, diagnostics)
+				self.insert_xds_listener_raw(w, diagnostics)
 			},
 			Some(XdsKind::Route(w)) => {
 				self
 					.resources
 					.insert(name, ResourceKind::Route(strng::new(&w.key)));
-				self.insert_xds_route(w, diagnostics)
+				self.insert_xds_route_raw(w, diagnostics)
 			},
 			Some(XdsKind::TcpRoute(w)) => {
 				self
 					.resources
 					.insert(name, ResourceKind::TcpRoute(strng::new(&w.key)));
-				self.insert_xds_tcp_route(w, diagnostics)
+				self.insert_xds_tcp_route_raw(w, diagnostics)
 			},
 			Some(XdsKind::ModelRoute(w)) => {
 				self
 					.resources
 					.insert(name, ResourceKind::ModelRoute(strng::new(&w.key)));
-				self.insert_xds_model_route(w, diagnostics)
+				self.insert_xds_model_route_raw(w, diagnostics)
 			},
 			// ModelRouter backends are declarations. The store materializes their
 			// LLM router from the declaration and the ModelRoutes that select it,
@@ -1987,41 +2274,45 @@ impl Store {
 					self
 						.resources
 						.insert(name, ResourceKind::ModelRouter(strng::new(&w.key)));
-					self.insert_xds_model_router(w)
+					self.insert_xds_model_router_raw(w)
 				},
 				_ => {
 					self
 						.resources
 						.insert(name, ResourceKind::Backend(strng::new(&w.key)));
-					self.insert_xds_backend(w, diagnostics)
+					self.insert_xds_backend_raw(w, diagnostics)
 				},
 			},
 			Some(XdsKind::Policy(w)) => {
 				self
 					.resources
 					.insert(name, ResourceKind::Policy(strng::new(&w.key)));
-				self.insert_xds_policy(w, diagnostics)
+				self.insert_xds_policy_raw(w, diagnostics)
 			},
 			_ => Err(anyhow::anyhow!("unknown resource type")),
 		}
 	}
 
-	fn insert_xds_bind(&mut self, raw: XdsBind, diagnostics: &mut Diagnostics) -> anyhow::Result<()> {
+	fn insert_xds_bind_raw(
+		&mut self,
+		raw: XdsBind,
+		diagnostics: &mut Diagnostics,
+	) -> anyhow::Result<()> {
 		let bind = Bind::from_xds(&raw, self.ipv6_enabled, diagnostics)?;
-		self.insert_bind(bind);
+		self.insert_bind_raw(bind);
 		Ok(())
 	}
-	fn insert_xds_listener(
+	fn insert_xds_listener_raw(
 		&mut self,
 		raw: XdsListener,
 		diagnostics: &mut Diagnostics,
 	) -> anyhow::Result<()> {
 		let (lis, bind_name) =
 			Listener::from_xds(&raw, diagnostics, self.dynamic_ca_cert_cache.clone())?;
-		self.insert_listener(lis, bind_name);
+		self.insert_listener_raw(lis, bind_name);
 		Ok(())
 	}
-	fn insert_xds_route(
+	fn insert_xds_route_raw(
 		&mut self,
 		raw: XdsRoute,
 		diagnostics: &mut Diagnostics,
@@ -2029,38 +2320,48 @@ impl Store {
 		let (route, listener_name, rgk) = Route::from_xds(&raw, diagnostics)?;
 		if let Some(rgk) = rgk {
 			// use group over service key here, the leaf route has a service key for policy
-			self.insert_route_into_group(route, rgk);
+			self.insert_http_route_target_raw(RouteTarget::RouteGroup(rgk), route);
 		} else if let Some(sk) = route.service_key.clone() {
-			self.insert_service_route(route, sk);
+			self.insert_http_route_target_raw(RouteTarget::Service(sk), route);
 		} else {
-			self.insert_route(route, listener_name);
+			self.insert_http_route_target_raw(RouteTarget::Listener(listener_name), route);
 		}
 		Ok(())
 	}
-	fn insert_xds_tcp_route(
+	#[cfg(test)]
+	fn insert_xds_route(
+		&mut self,
+		raw: XdsRoute,
+		diagnostics: &mut Diagnostics,
+	) -> anyhow::Result<()> {
+		self.insert_xds_route_raw(raw, diagnostics)?;
+		self.rebuild_subscription_registry();
+		Ok(())
+	}
+	fn insert_xds_tcp_route_raw(
 		&mut self,
 		raw: XdsTcpRoute,
 		diagnostics: &mut Diagnostics,
 	) -> anyhow::Result<()> {
 		let (route, listener_name) = TCPRoute::from_xds(&raw, diagnostics)?;
 		if let Some(sk) = route.service_key.clone() {
-			self.insert_service_tcp_route(route, sk);
+			self.insert_tcp_route_target(RouteTarget::Service(sk), route);
 			Ok(())
 		} else {
-			self.insert_tcp_route(route, listener_name);
+			self.insert_tcp_route_target(RouteTarget::Listener(listener_name), route);
 			Ok(())
 		}
 	}
-	fn insert_xds_model_route(
+	fn insert_xds_model_route_raw(
 		&mut self,
 		raw: XdsModelRoute,
 		diagnostics: &mut Diagnostics,
 	) -> anyhow::Result<()> {
 		let (route, listener_name) = agent::ModelRoute::from_xds(&raw, diagnostics)?;
-		self.insert_model_route(route, listener_name);
+		self.insert_model_route_raw(route, listener_name);
 		Ok(())
 	}
-	fn insert_xds_model_router(&mut self, raw: XdsBackend) -> anyhow::Result<()> {
+	fn insert_xds_model_router_raw(&mut self, raw: XdsBackend) -> anyhow::Result<()> {
 		let Some(crate::types::proto::agent::backend::Kind::ModelRouter(model_router)) =
 			raw.kind.as_ref()
 		else {
@@ -2078,26 +2379,26 @@ impl Store {
 				"model router backend cannot have inline policies"
 			));
 		}
-		self.insert_model_router(strng::new(&raw.key), strng::new(&model_router.router_key));
+		self.insert_model_router_raw(strng::new(&raw.key), strng::new(&model_router.router_key));
 		Ok(())
 	}
-	fn insert_xds_backend(
+	fn insert_xds_backend_raw(
 		&mut self,
 		raw: XdsBackend,
 		diagnostics: &mut Diagnostics,
 	) -> anyhow::Result<()> {
 		let key = strng::new(&raw.key);
 		let backend = crate::types::agent_xds::backend_with_policies_from_proto(&raw, diagnostics)?;
-		self.insert_backend(key, backend);
+		self.insert_backend_raw(key, backend);
 		Ok(())
 	}
-	fn insert_xds_policy(
+	fn insert_xds_policy_raw(
 		&mut self,
 		raw: XdsPolicy,
 		diagnostics: &mut Diagnostics,
 	) -> anyhow::Result<()> {
 		let policy = crate::types::agent_xds::targeted_policy_from_proto(&raw, diagnostics)?;
-		self.insert_policy(policy);
+		self.insert_policy_raw(policy);
 		Ok(())
 	}
 }
@@ -2304,53 +2605,54 @@ impl StoreUpdater {
 			// Here we use the 'name' as the key. This is appropriate for local case only
 			old_backends.remove(&b.backend.name());
 			next_state.backends.insert(b.backend.name());
-			s.insert_backend(b.backend.name(), b);
+			s.insert_backend_raw(b.backend.name(), b);
 		}
 		for (listener_key, routes) in listener_routes {
 			for route in routes {
 				old_routes.remove(&route.key);
 				next_state.routes.insert(route.key.clone());
-				s.insert_route(route, listener_key.clone());
+				s.insert_http_route_target_raw(RouteTarget::Listener(listener_key.clone()), route);
 			}
 		}
 		for (listener_key, routes) in listener_tcp_routes {
 			for route in routes {
 				old_tcp_routes.remove(&route.key);
 				next_state.tcp_routes.insert(route.key.clone());
-				s.insert_tcp_route(route, listener_key.clone());
+				s.insert_tcp_route_target(RouteTarget::Listener(listener_key.clone()), route);
 			}
 		}
 		for p in policies {
 			old_pols.remove(&p.key);
 			next_state.policies.insert(p.key.clone());
-			s.insert_policy(p);
+			s.insert_policy_raw(p);
 		}
 		for (rg_key, routes) in route_groups {
 			old_route_groups.remove(&rg_key);
 			next_state.route_groups.insert(rg_key.clone());
 			for r in routes {
-				s.insert_route_into_group(r, rg_key.clone());
+				s.insert_http_route_target_raw(RouteTarget::RouteGroup(rg_key.clone()), r);
 			}
 		}
 		for remaining_bind in old_binds {
 			s.listeners.remove(&remaining_bind);
-			s.remove_bind(remaining_bind);
+			s.remove_bind_raw(remaining_bind);
 		}
 		for remaining_route in old_routes {
-			s.remove_route(remaining_route);
+			s.remove_http_route_raw(&remaining_route);
 		}
 		for remaining_route in old_tcp_routes {
-			s.remove_tcp_route(remaining_route);
+			s.remove_tcp_route_from_targets(&remaining_route);
 		}
 		for remaining_policy in old_pols {
-			s.remove_policy(remaining_policy);
+			s.remove_policy_raw(remaining_policy);
 		}
 		for remaining_backend in old_backends {
-			s.remove_backend(remaining_backend);
+			s.remove_backend_raw(remaining_backend);
 		}
 		for remaining_rg in old_route_groups {
-			s.remove_route_group(remaining_rg);
+			s.remove_route_group_raw(remaining_rg);
 		}
+		s.rebuild_subscription_registry();
 		if !bind_errors.is_empty() {
 			anyhow::bail!(
 				"failed to start bind listener(s): {}",
@@ -2384,7 +2686,7 @@ impl agent_xds::Handler<ADPResource> for StoreUpdater {
 			match res {
 				XdsUpdate::Update(w) => {
 					let mut diagnostics = Diagnostics::default();
-					match state.insert_xds(w.name, w.resource, &mut diagnostics) {
+					match state.insert_xds_raw(w.name, w.resource, &mut diagnostics) {
 						Ok(()) => {
 							rejects.extend(
 								diagnostics
@@ -2398,10 +2700,11 @@ impl agent_xds::Handler<ADPResource> for StoreUpdater {
 				},
 				XdsUpdate::Remove(name) => {
 					debug!("handling delete {}", name);
-					state.remove_resource(&name);
+					state.remove_resource_raw(&name);
 				},
 			}
 		}
+		state.rebuild_subscription_registry();
 
 		// Reclaim excess capacity after the batch, leaving headroom for future updates.
 		macro_rules! shrink {
@@ -4897,5 +5200,388 @@ mod tests {
 			pols_b.access_log.is_none(),
 			"section-targeted policy should NOT apply to a different listener in the same set"
 		);
+	}
+
+	fn make_subscription_route(
+		key: &str,
+		cfg: crate::http::auth::SubscriptionPassthroughAuth,
+	) -> Route {
+		Route {
+			key: strng::new(key),
+			service_key: None,
+			service_port: 0,
+			name: RouteName {
+				name: strng::new(key),
+				namespace: strng::new("default"),
+				rule_name: None,
+				kind: None,
+			},
+			hostnames: vec![],
+			matches: vec![],
+			backends: vec![RouteBackendReference {
+				weight: 1,
+				target: agent::BackendReference::Backend(strng::literal!("default/target")).into(),
+				inline_policies: vec![BackendTrafficPolicy::backend_auth(
+					crate::http::auth::BackendAuthKind::SubscriptionPassthrough(Box::new(cfg)),
+				)],
+			}],
+			llm_router: None,
+			inline_policies: vec![],
+		}
+	}
+
+	#[test]
+	fn subscription_registry_tracks_route_backend_ref_policy_and_clears_on_removal() {
+		let mut store = Store::default();
+		let initial = store.subscription_registry();
+		assert!(!initial.has_any);
+		assert!(initial.cross_backend_ai_strip_headers.is_empty());
+		assert!(initial.cache_excluded_headers.is_empty());
+
+		let cfg = crate::http::auth::SubscriptionPassthroughAuth {
+			source_header: ::http::HeaderName::from_static("x-acme-subscription"),
+			strip_gateway_headers: vec![::http::HeaderName::from_static("x-acme-gateway-key")],
+			pool_mode_header: Some(::http::HeaderName::from_static("x-acme-pool-mode")),
+			seat_id_header: Some(::http::HeaderName::from_static("x-acme-seat-id")),
+			..Default::default()
+		};
+		store.insert_route(
+			make_subscription_route("route-sub", cfg),
+			strng::literal!("default/http"),
+		);
+
+		let populated = store.subscription_registry();
+		assert!(populated.has_any);
+		for expected in [
+			crate::http::auth::DEFAULT_UPSTREAM_AUTH_HEADER_STR,
+			crate::http::auth::DEFAULT_GATEWAY_KEY_HEADER_STR,
+			crate::llm::codex::ACCOUNT_ID_HEADER_STR,
+			crate::http::auth::DEFAULT_CREDENTIAL_MODE_HEADER_STR,
+			crate::http::auth::DEFAULT_SEAT_ID_HEADER_STR,
+			"x-acme-subscription",
+			"x-acme-gateway-key",
+			"x-acme-pool-mode",
+			"x-acme-seat-id",
+		] {
+			let header = ::http::HeaderName::from_static(expected);
+			assert!(
+				populated.cross_backend_ai_strip_headers.contains(&header),
+				"expected {expected} in cross_backend_ai_strip_headers"
+			);
+		}
+		for expected in ["x-acme-subscription", "x-acme-pool-mode", "x-acme-seat-id"] {
+			let header = ::http::HeaderName::from_static(expected);
+			assert!(
+				populated.cache_excluded_headers.contains(&header),
+				"expected {expected} in cache_excluded_headers"
+			);
+		}
+		assert!(
+			!populated
+				.cache_excluded_headers
+				.contains(&::http::HeaderName::from_static("x-acme-gateway-key"))
+		);
+
+		store.remove_route(strng::literal!("route-sub"));
+		let cleared = store.subscription_registry();
+		assert!(!cleared.has_any);
+		assert!(cleared.cross_backend_ai_strip_headers.is_empty());
+		assert!(cleared.cache_excluded_headers.is_empty());
+	}
+
+	#[test]
+	fn subscription_registry_excludes_passthrough_and_authorization_from_cross_backend_strip_headers()
+	{
+		let mut store = Store::default();
+		let auth_source_cfg = crate::http::auth::SubscriptionPassthroughAuth {
+			source_header: ::http::header::AUTHORIZATION,
+			passthrough_headers: vec![
+				::http::HeaderName::from_static("anthropic-beta"),
+				::http::HeaderName::from_static("anthropic-version"),
+			],
+			pool_mode_header: Some(::http::HeaderName::from_static("x-custom-mode")),
+			seat_id_header: Some(::http::HeaderName::from_static("x-custom-seat")),
+			..Default::default()
+		};
+		store.insert_policy(TargetedPolicy {
+			key: strng::literal!("auth-source-sub"),
+			name: None,
+			creation_timestamp: 0,
+			target: PolicyTarget::Backend(BackendTarget::Backend {
+				name: strng::literal!("claude"),
+				namespace: strng::literal!("default"),
+				section: None,
+				kind: None,
+			}),
+			inheritance: Default::default(),
+			policy: agent::PolicyType::Backend(BackendTrafficPolicy::backend_auth(
+				crate::http::auth::BackendAuthKind::SubscriptionPassthrough(Box::new(auth_source_cfg)),
+			)),
+		});
+
+		let custom_source_cfg = crate::http::auth::SubscriptionPassthroughAuth {
+			source_header: ::http::HeaderName::from_static("x-acme-subscription"),
+			passthrough_headers: vec![::http::HeaderName::from_static("x-passthrough-only")],
+			..Default::default()
+		};
+		store.insert_route(
+			make_subscription_route("custom-source-route", custom_source_cfg),
+			strng::literal!("default/http"),
+		);
+
+		let registry = store.subscription_registry();
+		assert!(registry.has_any);
+		assert!(
+			!registry
+				.cross_backend_ai_strip_headers
+				.contains(&::http::header::AUTHORIZATION),
+			"authorization must never be stripped across non-subscription AI attempts"
+		);
+		for excluded in ["anthropic-beta", "anthropic-version", "x-passthrough-only"] {
+			assert!(
+				!registry
+					.cross_backend_ai_strip_headers
+					.contains(&::http::HeaderName::from_static(excluded)),
+				"passthrough header {excluded} must not be stripped across backends"
+			);
+		}
+		assert!(
+			registry
+				.cross_backend_ai_strip_headers
+				.contains(&::http::HeaderName::from_static("x-acme-subscription"))
+		);
+		for cache_excluded in [
+			::http::header::AUTHORIZATION,
+			::http::HeaderName::from_static("x-acme-subscription"),
+			::http::HeaderName::from_static("x-custom-mode"),
+			::http::HeaderName::from_static("x-custom-seat"),
+		] {
+			assert!(
+				registry.cache_excluded_headers.contains(&cache_excluded),
+				"expected {cache_excluded} in cache_excluded_headers"
+			);
+		}
+	}
+
+	#[test]
+	fn router_subscription_capabilities_caches_and_refreshes_on_policy_and_route_changes() {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+		use crate::llm::model_router::{
+			ModelRoute as RouterModelRoute, ModelRoutePolicies, ModelRouter, ModelVisibility,
+		};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let make_ai_backend = |name: &str, provider_name: &str, auth: BackendAuth| {
+			let provider = crate::llm::NamedAIProvider {
+				name: strng::new(provider_name),
+				provider: crate::llm::AIProvider::OpenAI(crate::llm::openai::Provider {
+					model_override: Some("gpt-5".into()),
+					moderation: None,
+				}),
+				provider_backend: None,
+				host_override: None,
+				path_override: None,
+				path_prefix: None,
+				tokenize: false,
+				inline_policies: vec![BackendTrafficPolicy::BackendAuth(auth)],
+			};
+			BackendWithPolicies::from(Backend::AI(
+				ResourceName::new(strng::new(name), strng::literal!("default")),
+				crate::llm::AIBackend::new(EndpointSet::new(vec![vec![(
+					strng::new(provider_name),
+					provider,
+				)]])),
+			))
+		};
+
+		let mut store = Store::default();
+		let vault_backend = make_ai_backend(
+			"vault-be",
+			"openai-vault",
+			BackendAuth::new(BackendAuthKind::Key {
+				value: SecretString::from("sk-vault".to_owned()).into(),
+				location: None,
+			}),
+		);
+		let seat_source = ::http::HeaderName::from_static("x-router-seat");
+		let seat_backend = make_ai_backend(
+			"seat-be",
+			"codex-seat",
+			BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(
+				SubscriptionPassthroughAuth {
+					source_header: seat_source.clone(),
+					..Default::default()
+				},
+			))),
+		);
+		store.insert_backend(strng::literal!("default/vault-be"), vault_backend);
+		store.insert_backend(strng::literal!("default/seat-be"), seat_backend);
+
+		let router_key = strng::literal!("/llm:router:default/http");
+		store.insert_model_router(strng::literal!("router-decl"), router_key.clone());
+		store.insert_model_route(
+			agent::ModelRoute {
+				key: strng::literal!("mr-primary"),
+				name: strng::literal!("gpt-5"),
+				router_key: router_key.clone(),
+				kind: agent::ModelRouteKind::Concrete(RouterModelRoute {
+					discovery: None,
+					id: None,
+					route_key: None,
+					name: "gpt-5".to_string(),
+					created: 0,
+					visibility: ModelVisibility::Public,
+					header_matches: vec![],
+					backend: RouteBackendReference {
+						weight: 1,
+						target: agent::BackendReference::Backend(strng::literal!("default/vault-be")).into(),
+						inline_policies: vec![],
+					},
+					policies: ModelRoutePolicies {
+						passthrough: None,
+						llm: Arc::default(),
+						authorization: None,
+					},
+					backend_policies: vec![],
+				}),
+			},
+			strng::literal!("default/http"),
+		);
+
+		let caps = store
+			.router_subscription_capabilities(&router_key)
+			.expect("vault router capabilities cached");
+		assert!(!caps.0);
+		assert!(caps.1.is_empty());
+
+		// Adding a seat-backed model route refreshes cached capabilities to true.
+		store.insert_model_route(
+			agent::ModelRoute {
+				key: strng::literal!("mr-seat"),
+				name: strng::literal!("codex-5"),
+				router_key: router_key.clone(),
+				kind: agent::ModelRouteKind::Concrete(RouterModelRoute {
+					discovery: None,
+					id: None,
+					route_key: None,
+					name: "codex-5".to_string(),
+					created: 0,
+					visibility: ModelVisibility::Public,
+					header_matches: vec![],
+					backend: RouteBackendReference {
+						weight: 1,
+						target: agent::BackendReference::Backend(strng::literal!("default/seat-be")).into(),
+						inline_policies: vec![],
+					},
+					policies: ModelRoutePolicies {
+						passthrough: None,
+						llm: Arc::default(),
+						authorization: None,
+					},
+					backend_policies: vec![],
+				}),
+			},
+			strng::literal!("default/http"),
+		);
+
+		let refreshed = store
+			.router_subscription_capabilities(&router_key)
+			.expect("seat router capabilities cached");
+		assert!(refreshed.0);
+		assert_eq!(refreshed.1.len(), 1);
+		assert_eq!(refreshed.1[0].source_header, seat_source);
+		assert!(store.subscription_registry().has_any);
+
+		// Removing the seat model route refreshes router capabilities back to vault-only,
+		// while the unreferenced seat backend remains in the store until removed.
+		store.remove_model_route(strng::literal!("mr-seat"));
+		let reverted = store
+			.router_subscription_capabilities(&router_key)
+			.expect("reverted router capabilities cached");
+		assert!(!reverted.0);
+		assert!(reverted.1.is_empty());
+		assert!(store.subscription_registry().has_any);
+
+		store.remove_backend(strng::literal!("default/seat-be"));
+		assert!(!store.subscription_registry().has_any);
+
+		// Attaching a subscriptionPassthrough policy to the router itself inherits onto targets.
+		let explicit_router_key = strng::literal!("default/custom-router");
+		let explicit_router = ModelRouter::new(
+			vec![RouterModelRoute {
+				discovery: None,
+				id: None,
+				route_key: None,
+				name: "plain".to_string(),
+				created: 0,
+				visibility: ModelVisibility::Public,
+				header_matches: vec![],
+				backend: RouteBackendReference {
+					weight: 1,
+					target: agent::BackendReference::Backend(strng::literal!("default/plain-be")).into(),
+					inline_policies: vec![],
+				},
+				policies: ModelRoutePolicies {
+					passthrough: None,
+					llm: Arc::default(),
+					authorization: None,
+				},
+				backend_policies: vec![],
+			}],
+			vec![],
+		);
+		store.insert_backend(
+			strng::literal!("default/plain-be"),
+			BackendWithPolicies::from(Backend::Opaque(
+				ResourceName::new(strng::literal!("plain-be"), strng::literal!("default")),
+				agent::Target::Hostname(strng::literal!("api.example.com"), 443),
+			)),
+		);
+		store.insert_backend(
+			explicit_router_key.clone(),
+			BackendWithPolicies::from(Backend::LLMRouter(
+				ResourceName::new(strng::literal!("custom-router"), strng::literal!("default")),
+				Arc::new(explicit_router),
+			)),
+		);
+		let plain_caps = store
+			.router_subscription_capabilities(&explicit_router_key)
+			.expect("explicit router capabilities cached");
+		assert!(!plain_caps.0);
+
+		let inherited_source = ::http::HeaderName::from_static("x-router-inherited");
+		store.insert_policy(TargetedPolicy {
+			key: strng::literal!("router-parent-sub"),
+			name: None,
+			creation_timestamp: 0,
+			target: PolicyTarget::Backend(BackendTarget::Backend {
+				name: strng::literal!("custom-router"),
+				namespace: strng::literal!("default"),
+				section: None,
+				kind: None,
+			}),
+			inheritance: Default::default(),
+			policy: agent::PolicyType::Backend(BackendTrafficPolicy::backend_auth(
+				BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth {
+					source_header: inherited_source.clone(),
+					..Default::default()
+				})),
+			)),
+		});
+		let inherited_caps = store
+			.router_subscription_capabilities(&explicit_router_key)
+			.expect("inherited router capabilities cached");
+		assert!(inherited_caps.0);
+		assert_eq!(inherited_caps.1.len(), 1);
+		assert_eq!(inherited_caps.1[0].source_header, inherited_source);
+
+		store.remove_policy(strng::literal!("router-parent-sub"));
+		let after_policy_removal = store
+			.router_subscription_capabilities(&explicit_router_key)
+			.expect("router capabilities refreshed after policy removal");
+		assert!(!after_policy_removal.0);
+		assert!(after_policy_removal.1.is_empty());
 	}
 }

@@ -197,3 +197,146 @@ fn set_required_fields_keeps_client_anthropic_version() {
 
 	assert_eq!(req.headers()["anthropic-version"], "2099-01-01");
 }
+
+#[tokio::test]
+async fn subscription_passthrough_anthropic_oauth_keeps_bearer_strips_api_key() {
+	use crate::http::auth::{
+		AppliedCredentialMode, BackendAuth, BackendAuthKind, BackendInfo, CredentialBillingMode,
+		SubscriptionPassthroughAuth,
+	};
+	use crate::test_helpers::proxymock::setup_proxy_test;
+	use crate::types::agent::{BackendTarget, Target};
+
+	let inputs = setup_proxy_test("{}").unwrap().pi;
+	let info = BackendInfo {
+		target: BackendTarget::Invalid,
+		call_target: Target::from(("api.anthropic.com", 443)),
+		inputs,
+	};
+	let oauth = format!("{OAUTH_TOKEN_PREFIX}01-test-claude-max");
+	let mut req = ::http::Request::builder()
+		.method("POST")
+		.uri("https://api.anthropic.com/v1/messages")
+		.header("x-gateway-key", "gw-secret")
+		.header("x-upstream-authorization", format!("Bearer {oauth}"))
+		.header("x-api-key", "stale-client-api-key")
+		.header("anthropic-version", "2023-06-01")
+		.header("anthropic-beta", "oauth-2025-04-20,claude-code-20250219")
+		.body(crate::http::Body::empty())
+		.unwrap();
+
+	let auth = SubscriptionPassthroughAuth {
+		required_prefix: Some(OAUTH_TOKEN_PREFIX.to_owned()),
+		..Default::default()
+	};
+	let backend_auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(auth)));
+	crate::http::auth::apply_backend_auth(&info, &backend_auth, &mut req)
+		.await
+		.expect("valid sk-ant-oat token succeeds");
+
+	let provider = AIProvider::Anthropic(anthropic::Provider {
+		model_override: None,
+	});
+	provider
+		.set_required_fields(&mut req, RouteType::Messages, None, None)
+		.unwrap();
+
+	assert_eq!(
+		req
+			.headers()
+			.get(::http::header::AUTHORIZATION)
+			.and_then(|v| v.to_str().ok()),
+		Some(format!("Bearer {oauth}").as_str())
+	);
+	assert!(!req.headers().contains_key("x-api-key"));
+	assert!(!req.headers().contains_key("x-gateway-key"));
+	assert!(!req.headers().contains_key("x-upstream-authorization"));
+	assert_eq!(req.headers()["anthropic-version"], "2023-06-01");
+	assert_eq!(
+		req.headers()["anthropic-beta"],
+		"oauth-2025-04-20,claude-code-20250219"
+	);
+	assert_eq!(
+		req.extensions().get::<AppliedCredentialMode>(),
+		Some(&AppliedCredentialMode {
+			mode: CredentialBillingMode::SeatPassthrough,
+			seat_id: None,
+		})
+	);
+}
+
+#[tokio::test]
+async fn subscription_passthrough_anthropic_oauth_rejects_non_oauth_token() {
+	use crate::http::auth::{
+		BackendAuth, BackendAuthError, BackendAuthKind, BackendInfo, SubscriptionPassthroughAuth,
+	};
+	use crate::test_helpers::proxymock::setup_proxy_test;
+	use crate::types::agent::{BackendTarget, Target};
+
+	let inputs = setup_proxy_test("{}").unwrap().pi;
+	let info = BackendInfo {
+		target: BackendTarget::Invalid,
+		call_target: Target::from(("api.anthropic.com", 443)),
+		inputs,
+	};
+	let mut req = ::http::Request::builder()
+		.method("POST")
+		.uri("https://api.anthropic.com/v1/messages")
+		.header("x-upstream-authorization", "Bearer sk-ant-api03-not-oauth")
+		.body(crate::http::Body::empty())
+		.unwrap();
+
+	let auth = SubscriptionPassthroughAuth {
+		required_prefix: Some(OAUTH_TOKEN_PREFIX.to_owned()),
+		..Default::default()
+	};
+	let backend_auth = BackendAuth::new(BackendAuthKind::SubscriptionPassthrough(Box::new(auth)));
+	let err = crate::http::auth::apply_backend_auth(&info, &backend_auth, &mut req)
+		.await
+		.unwrap_err();
+	assert!(matches!(
+		err,
+		crate::proxy::ProxyError::BackendAuthenticationFailed(
+			BackendAuthError::SubscriptionCredential(_)
+		)
+	));
+}
+
+#[tokio::test]
+async fn vaulted_anthropic_backend_uses_x_api_key_without_leaking_caller_bearer() {
+	use secrecy::SecretString;
+
+	use crate::http::auth::{BackendAuth, BackendAuthKind, BackendInfo};
+	use crate::test_helpers::proxymock::setup_proxy_test;
+	use crate::types::agent::{BackendTarget, Target};
+
+	let inputs = setup_proxy_test("{}").unwrap().pi;
+	let info = BackendInfo {
+		target: BackendTarget::Invalid,
+		call_target: Target::from(("api.anthropic.com", 443)),
+		inputs,
+	};
+	let mut req = ::http::Request::builder()
+		.method("POST")
+		.uri("https://api.anthropic.com/v1/messages")
+		.body(crate::http::Body::empty())
+		.unwrap();
+
+	let backend_auth = BackendAuth::new(BackendAuthKind::Key {
+		value: SecretString::from("sk-ant-api03-vaulted".to_owned()).into(),
+		location: None,
+	});
+	crate::http::auth::apply_backend_auth(&info, &backend_auth, &mut req)
+		.await
+		.expect("vaulted key applies");
+
+	let provider = AIProvider::Anthropic(anthropic::Provider {
+		model_override: None,
+	});
+	provider
+		.set_required_fields(&mut req, RouteType::Messages, None, None)
+		.unwrap();
+
+	assert!(!req.headers().contains_key(::http::header::AUTHORIZATION));
+	assert_eq!(req.headers()["x-api-key"], "sk-ant-api03-vaulted");
+}

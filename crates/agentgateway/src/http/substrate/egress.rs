@@ -749,6 +749,9 @@ fn token_exchange_error(error: FetchError) -> ProxyError {
 		FetchError::Backend(BackendAuthError::Local(_)) => {
 			ProxyError::SubstrateEgressMisconfigured(format!("invalid token exchange request: {detail}"))
 		},
+		FetchError::Backend(BackendAuthError::SubscriptionCredential(_)) => {
+			ProxyError::SubstrateEgressDenied(format!("subscription credential rejected: {detail}"))
+		},
 		FetchError::Backend(BackendAuthError::CredentialProvider(_)) => {
 			ProxyError::SubstrateEgressUnavailable(format!(
 				"token exchange endpoint unavailable: {detail}"

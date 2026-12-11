@@ -7,7 +7,7 @@ use http::Response;
 use itertools::Itertools;
 use tracing::debug;
 
-use crate::{StreamingUsageGuard, logged_response_parsing, parse, types};
+use crate::{StreamingUsageGuard, parse, types};
 
 #[cfg(test)]
 #[path = "completions_tests.rs"]
@@ -16,8 +16,10 @@ mod tests;
 pub(crate) fn parse_chat_completion_error(
 	bytes: &Bytes,
 ) -> Result<types::completions::typed::ChatCompletionErrorResponse, crate::AIError> {
+	// Not logged here: an error body in another shape is expected from some upstreams, and the
+	// caller falls back to rendering it in the client's error format.
 	serde_json::from_slice::<types::completions::typed::ChatCompletionErrorResponse>(bytes)
-		.map_err(logged_response_parsing(bytes))
+		.map_err(crate::AIError::ResponseParsing)
 }
 
 /// Translate a Google error response into an OpenAI Chat Completions error response.

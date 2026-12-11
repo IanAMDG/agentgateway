@@ -43,6 +43,7 @@ impl ProxyError {
 			| ProxyError::NoValidBackends
 			| ProxyError::BackendDoesNotExist => ProxyResponseReason::NoHealthyBackend,
 			ProxyError::UpgradeFailed(_, _)
+			| ProxyError::UpgradeRequiresHttp1
 			| ProxyError::InvalidRequest
 			| ProxyError::MethodNotAllowed
 			| ProxyError::ProcessingString(_)
@@ -69,6 +70,10 @@ impl ProxyError {
 			ProxyError::McpAuthenticationFailure(_, _) => ProxyResponseReason::JwtAuth,
 			ProxyError::BasicAuthenticationFailure(_) => ProxyResponseReason::BasicAuth,
 			ProxyError::APIKeyAuthenticationFailure(_) => ProxyResponseReason::APIKeyAuth,
+			ProxyError::BackendAuthenticationFailed(
+				http::auth::BackendAuthError::SubscriptionCredential(_),
+			)
+			| ProxyError::SeatPoolExhausted => ProxyResponseReason::SubscriptionAuth,
 			ProxyError::ExternalAuthorizationFailed(_) => ProxyResponseReason::ExtAuth,
 			ProxyError::MCP(mcp::Error::RateLimited { .. }) => ProxyResponseReason::RateLimit,
 			ProxyError::MCP(mcp::Error::Authorization(..)) => ProxyResponseReason::Authorization,
@@ -135,6 +140,8 @@ pub enum ProxyResponseReason {
 	BasicAuth,
 	/// API Key authentication failed
 	APIKeyAuth,
+	/// Upstream subscription credential authentication failed
+	SubscriptionAuth,
 	/// External Authorization failed
 	ExtAuth,
 	/// Authorization failed
@@ -237,6 +244,8 @@ pub enum ProxyError {
 	AuthorizationFailed,
 	#[error("backend authentication failed: {0}")]
 	BackendAuthenticationFailed(#[from] http::auth::BackendAuthError),
+	#[error("seat pool exhausted")]
+	SeatPoolExhausted,
 	#[error("parsing body: {0}")]
 	Body(http::Error),
 	#[error("upstream call failed: {0:?}")]
@@ -309,6 +318,10 @@ pub enum ProxyError {
 	ResponseBodyBufferFailed(anyhow::Error),
 	#[error("request upgrade failed, backend tried {1:?} but {0:?} was requested")]
 	UpgradeFailed(Option<HeaderValue>, Option<HeaderValue>),
+	#[error(
+		"request upgrade cannot be sent upstream: the backend is configured for HTTP/2, which cannot carry an HTTP/1.1 upgrade"
+	)]
+	UpgradeRequiresHttp1,
 	#[error("mcp: {0}")]
 	MCP(mcp::Error),
 	/// A complete response the gateway sends instead of the upstream's, such as a `directResponse`
@@ -428,6 +441,7 @@ impl ProxyError {
 			ProxyError::UpstreamCallFailed(_) => true,
 			ProxyError::UpstreamCallTimeout => true,
 			ProxyError::DnsResolution { .. } => true,
+			ProxyError::SeatPoolExhausted => true,
 			ProxyError::MCP(mcp::Error::SendError(_, _, retryable)) => *retryable,
 			_ => false,
 		}
@@ -493,7 +507,11 @@ impl ProxyError {
 			ProxyError::ExternalAuthorizationFailed(_) | ProxyError::AuthorizationFailed => {
 				"authorization failed"
 			},
+			ProxyError::BackendAuthenticationFailed(
+				http::auth::BackendAuthError::SubscriptionCredential(_),
+			) => "upstream subscription credential authentication failed",
 			ProxyError::BackendAuthenticationFailed(_) => "backend authentication failed",
+			ProxyError::SeatPoolExhausted => "seat pool exhausted",
 			ProxyError::Body(_) => "request body error",
 			ProxyError::UpstreamCallFailed(e) => external_upstream_message(e),
 			ProxyError::UpstreamCallTimeout | ProxyError::RequestTimeout => "request timeout",
@@ -506,6 +524,9 @@ impl ProxyError {
 			ProxyError::ConcurrencyLimitExceeded { .. } => "concurrency limit exceeded",
 			ProxyError::InvalidRequest => "invalid request",
 			ProxyError::UpgradeFailed(_, _) => "request upgrade failed",
+			ProxyError::UpgradeRequiresHttp1 => {
+				"request upgrade is not supported: the backend is configured for HTTP/2"
+			},
 			ProxyError::MethodNotAllowed => "method not allowed",
 			ProxyError::RequestBodyBufferFailed(_) => "request body too large",
 			ProxyError::ResponseBodyBufferFailed(_) => "upstream response too large",
@@ -529,12 +550,15 @@ impl ProxyError {
 			ProxyError::BackendAuthenticationFailed(ref error) => match error {
 				http::auth::BackendAuthError::Local(_) => StatusCode::INTERNAL_SERVER_ERROR,
 				http::auth::BackendAuthError::CredentialProvider(_) => StatusCode::BAD_GATEWAY,
+				http::auth::BackendAuthError::SubscriptionCredential(_) => StatusCode::UNAUTHORIZED,
 			},
+			ProxyError::SeatPoolExhausted => StatusCode::SERVICE_UNAVAILABLE,
 			ProxyError::InvalidBackendType => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::ExtProc(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			ProxyError::CsrfValidationFailed => StatusCode::FORBIDDEN,
 
 			ProxyError::UpgradeFailed(_, _) => StatusCode::BAD_GATEWAY,
+			ProxyError::UpgradeRequiresHttp1 => StatusCode::BAD_GATEWAY,
 
 			// Should it be 4xx?
 			ProxyError::FilterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1377,5 +1401,19 @@ mod tests {
 
 		assert_eq!(err.external_message(), "connection refused");
 		assert!(err.to_string().contains("connection refused"));
+	}
+
+	#[test]
+	fn subscription_credential_error_maps_to_distinct_reason_and_safe_message() {
+		let err = ProxyError::BackendAuthenticationFailed(
+			http::auth::BackendAuthError::subscription_credential(anyhow::anyhow!(
+				"secret-token-bytes rejected in x-upstream-authorization"
+			)),
+		);
+		assert_eq!(err.as_reason(), ProxyResponseReason::SubscriptionAuth);
+		assert_eq!(err.http_status(), StatusCode::UNAUTHORIZED);
+		let msg = err.external_message();
+		assert!(msg.contains("subscription"), "got: {msg}");
+		assert!(!msg.contains("secret-token-bytes"), "got: {msg}");
 	}
 }

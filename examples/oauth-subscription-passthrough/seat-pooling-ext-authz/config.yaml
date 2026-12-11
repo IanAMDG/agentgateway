@@ -1,0 +1,100 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+config:
+  # Demo/local testing only: sqlite::memory: loses budget counters on restart.
+  # Use a persistent SQLite file path or PostgreSQL URL in production so Paid
+  # spillover budgets survive process restarts.
+  database:
+    url: "sqlite::memory:"
+  # x-upstream-authorization and x-gateway-key (plus authorization and proxy-authorization)
+  # are redacted from trace/debug output by default. Add any custom header names here:
+  # sensitiveHeaders:
+  # - x-custom-subscription-token
+frontendPolicies:
+  accessLog:
+    add:
+      llm.credential_mode: llm.credentialMode
+      llm.seat_id: llm.seatId
+      llm.spilled_over: llm.spilledOver
+      llm.seat_skipped: llm.seatSkipped
+binds:
+- port: 3000
+  listeners:
+  - name: oauth-seat-pool
+    routes:
+    - name: codex-seat-pool
+      matches:
+      - path:
+          pathPrefix: /
+      policies:
+        apiKey:
+          mode: strict
+          location:
+            header:
+              name: x-gateway-key
+          keys:
+          - key: gw-demo-user-key
+            metadata:
+              name: pool-tenant
+            budgets:
+            - name: pool-seat-tokens
+              billingMode: Seat
+              limit:
+                unit: Tokens
+                amount: 2000000
+              window:
+                rolling: 24h
+              onBudgetExceeded: Block
+            - name: paid-spillover-usd
+              billingMode: Paid
+              limit:
+                unit: USD
+                amount: 25
+              window:
+                rolling: 24h
+              onBudgetExceeded: Block
+        extAuthz:
+          host: localhost:8081
+          protocol:
+            http:
+              path: '"/authorize"'
+              # Forward verified caller identity after apiKey strips x-gateway-key.
+              addRequestHeaders:
+                x-tenant-id: apiKey.name
+              # Allocator Allow response options:
+              # - Lease granted: inject x-upstream-authorization, x-gateway-credential-mode: seat_pool,
+              #   and x-gateway-seat-id.
+              # - Pool exhausted (failover to openai-vault without health eviction): inject
+              #   x-gateway-credential-mode: pool_exhausted.
+              # - Omitting x-upstream-authorization with requireCredential: true fails closed
+              #   with a non-retryable 401 (no vault failover).
+              includeResponseHeaders:
+              - x-upstream-authorization
+              - x-gateway-credential-mode
+              - x-gateway-seat-id
+              - chatgpt-account-id
+        ai:
+          routes:
+            /v1/responses: responses
+        retry:
+          attempts: 2
+          codes: [429]
+      backends:
+      - ai:
+          groups:
+          - providers:
+            - name: codex-pool
+              provider:
+                codex: {}
+              policies:
+                backendAuth:
+                  subscriptionPassthrough:
+                    sourceHeader: x-upstream-authorization
+                    passthroughHeaders:
+                    - chatgpt-account-id
+          - providers:
+            - name: openai-vault
+              provider:
+                openAI: {}
+              policies:
+                backendAuth:
+                  key: $OPENAI_API_KEY

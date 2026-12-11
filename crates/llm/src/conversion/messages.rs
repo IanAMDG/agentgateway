@@ -334,7 +334,7 @@ pub fn translate_anthropic_error(
 		r#type: "error".to_string(),
 		error: messages::MessagesError {
 			r#type: anthropic_error_type(status).to_string(),
-			message: String::from_utf8_lossy(bytes).into_owned(),
+			message: super::upstream_error::upstream_error_message(bytes, status),
 		},
 	};
 	Ok(Bytes::from(
@@ -514,9 +514,9 @@ pub mod from_completions {
 			event_id: None,
 			error: completions::ChatCompletionError {
 				r#type: Some("invalid_request_error".to_string()),
-				message: res
-					.map(|res| res.error.message)
-					.unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+				message: res.map(|res| res.error.message).unwrap_or_else(|| {
+					crate::conversion::upstream_error::extract_error_message(bytes).unwrap_or_default()
+				}),
 				param: None,
 				code: None,
 				event_id: None,

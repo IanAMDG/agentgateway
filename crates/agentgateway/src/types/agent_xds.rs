@@ -133,6 +133,7 @@ fn override_ai_provider_model(provider: &mut AIProvider, model: &str) {
 	match provider {
 		AIProvider::Anthropic(provider) => provider.model_override = model,
 		AIProvider::OpenAI(provider) => provider.model_override = model,
+		AIProvider::Codex(provider) => provider.model_override = model,
 		AIProvider::Copilot(provider) => provider.model_override = model,
 		AIProvider::Gemini(provider) => provider.model_override = model,
 		AIProvider::Custom(provider) => provider.model_override = model,
@@ -1247,6 +1248,7 @@ fn convert_backend_ai_policy(
 			.iter()
 			.map(|(k, v)| (strng::new(k), convert_route_type(*v, diagnostics)))
 			.collect(),
+		allow_responses_websocket: None,
 	};
 
 	// Compile wildcard patterns from model_aliases
@@ -1927,6 +1929,7 @@ impl ModelRoute {
 										.collect(),
 									ttl: permissive_cel_expression_arc(diagnostics, field("cache.ttl"), &cache.ttl),
 									max_entries: http::ext_authz::effective_cache_entries(cache.max_entries as usize),
+									exclude_when_injecting: Vec::new(),
 								})
 							})
 							.transpose()?;
@@ -3478,6 +3481,7 @@ fn external_auth_from_proto(
 				key,
 				ttl,
 				max_entries,
+				exclude_when_injecting: Vec::new(),
 			})
 		})
 		.transpose()?;

@@ -4,7 +4,7 @@ use serde_json::Value;
 use crate::conversion::value_text as text;
 use crate::types::gemini::{GoogleError, GoogleErrorResponse, decisions as google};
 use crate::types::{decisions, systemone};
-use crate::{AIError, InputFormat, json, logged_response_parsing};
+use crate::{AIError, InputFormat, json};
 
 pub mod from_responses {
 	use bytes::Bytes;
@@ -515,8 +515,10 @@ pub fn translate_error_to_systemone(bytes: &bytes::Bytes) -> Result<bytes::Bytes
 /// rather than `{"error": {...}}` when using the Vertex AI shim.
 pub(crate) fn parse_google_error(bytes: &bytes::Bytes) -> Result<GoogleErrorResponse, AIError> {
 	serde_json::from_slice::<GoogleErrorResponse>(bytes).or_else(|_| {
+		// Not logged here: the caller falls back to rendering an unrecognized error body in the
+		// client's error format.
 		serde_json::from_slice::<Vec<GoogleErrorResponse>>(bytes)
-			.map_err(logged_response_parsing(bytes))?
+			.map_err(AIError::ResponseParsing)?
 			.into_iter()
 			.next()
 			.ok_or_else(|| {

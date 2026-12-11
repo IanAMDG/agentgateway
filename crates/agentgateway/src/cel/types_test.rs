@@ -152,6 +152,10 @@ fn build_test_request() -> crate::http::Request {
 		cost_rates: None,
 		cost_status: None,
 		model: None,
+		credential_mode: None,
+		seat_id: None,
+		spilled_over: false,
+		seat_skipped: false,
 	};
 	req.extensions_mut().insert(llm);
 
@@ -779,4 +783,31 @@ fn test_source_connect_headers_sensitive_redacted_in_debug() {
 		debug.contains("custom-value"),
 		"non-sensitive header should still be visible in Debug: {debug}"
 	);
+}
+
+#[test]
+fn test_llm_credential_telemetry_fields() {
+	let mut req = build_test_request();
+	let mut llm = req.extensions_mut().remove::<LLMContext>().unwrap();
+	llm.credential_mode = Some(llm::CredentialBillingMode::SeatPool);
+	llm.seat_id = Some("seat-42".into());
+	llm.spilled_over = true;
+	llm.seat_skipped = true;
+	req.extensions_mut().insert(llm);
+
+	let exec = Executor::new_request(&req);
+	assert_eq!(
+		exec
+			.eval(&Expression::new_strict("llm.credentialMode").unwrap())
+			.unwrap(),
+		Value::String("seat_pool".into())
+	);
+	assert_eq!(
+		exec
+			.eval(&Expression::new_strict("llm.seatId").unwrap())
+			.unwrap(),
+		Value::String("seat-42".into())
+	);
+	assert!(exec.eval_bool(&Expression::new_strict("llm.spilledOver").unwrap()));
+	assert!(exec.eval_bool(&Expression::new_strict("llm.seatSkipped").unwrap()));
 }

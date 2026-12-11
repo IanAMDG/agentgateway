@@ -13,10 +13,30 @@ use crate::{OutputMessage, OutputMessagePart, StreamingUsageGuard, parse, types}
 #[serde(untagged)]
 enum StreamResponse {
 	// Attempt to parse it properly
-	Typed(types::responses::typed::ResponseStreamEvent),
+	Typed(RecognizedStreamEvent),
 	// Fallback to detect mode. This is useful if the provider breaks the spec (which happens with custom
-	// providers but also OpenAI themselves, often)
+	// providers but also OpenAI themselves, often), and for event types the typed enum does not know,
+	// so any usage they carry is still read.
 	Raw(detect::StreamResponse),
+}
+
+/// A typed Responses stream event whose type is one the enum names; an unrecognized type fails to
+/// deserialize so the untagged [`StreamResponse`] falls back to the raw event.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "types::responses::typed::ResponseStreamEvent")]
+struct RecognizedStreamEvent(types::responses::typed::ResponseStreamEvent);
+
+impl TryFrom<types::responses::typed::ResponseStreamEvent> for RecognizedStreamEvent {
+	type Error = &'static str;
+
+	fn try_from(event: types::responses::typed::ResponseStreamEvent) -> Result<Self, Self::Error> {
+		match event {
+			types::responses::typed::ResponseStreamEvent::Unrecognized => {
+				Err("unrecognized Responses stream event type")
+			},
+			event => Ok(Self(event)),
+		}
+	}
 }
 
 pub fn passthrough_stream(
@@ -45,7 +65,7 @@ pub fn passthrough_stream(
 			return;
 		};
 		let event = match event {
-			StreamResponse::Typed(e) => e,
+			StreamResponse::Typed(RecognizedStreamEvent(e)) => e,
 			StreamResponse::Raw(raw) => {
 				detect::amend_from_stream_response(&mut log, &raw);
 				return;
@@ -932,6 +952,12 @@ pub mod from_messages {
 					responses::ResponseStreamEvent::ResponseOutputTextDone(_) => {},
 					responses::ResponseStreamEvent::ResponseReasoningTextDelta(_)
 					| responses::ResponseStreamEvent::ResponseReasoningTextDone(_) => {},
+					// Providers add event types of their own (Codex sends `response.metadata`). The
+					// Messages stream is built only from the standard events above, and usage is read
+					// from the terminal response, so these are skipped.
+					responses::ResponseStreamEvent::Unrecognized => {
+						tracing::trace!("skipping unrecognized OpenAI Responses stream event");
+					},
 				},
 			}
 			if state.failed {

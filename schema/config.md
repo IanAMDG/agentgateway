@@ -330,6 +330,7 @@
 |`binds[].listeners[].routes[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].routes[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`binds[].listeners[].routes[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`binds[].listeners[].routes[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -480,6 +481,7 @@
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`binds[].listeners[].routes[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`binds[].listeners[].routes[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`binds[].listeners[].routes[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -523,6 +525,7 @@
 |`binds[].listeners[].routes[].policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].routes[].policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].routes[].policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].routes[].policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].routes[].policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`binds[].listeners[].routes[].policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`binds[].listeners[].routes[].policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -551,6 +554,7 @@
 |`binds[].listeners[].routes[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].routes[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].routes[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].routes[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].routes[].policies.extProc`|object|Send request and response data to an external processing service.|
 |`binds[].listeners[].routes[].policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`binds[].listeners[].routes[].policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -738,7 +742,7 @@
 |`binds[].listeners[].routes[].backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`binds[].listeners[].routes[].backends[].ai`|object||
 |`binds[].listeners[].routes[].backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`binds[].listeners[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`binds[].listeners[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI`|object||
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -748,6 +752,10 @@
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`binds[].listeners[].routes[].backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`binds[].listeners[].routes[].backends[].ai.provider.codex`|object||
+|`binds[].listeners[].routes[].backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`binds[].listeners[].routes[].backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`binds[].listeners[].routes[].backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`binds[].listeners[].routes[].backends[].ai.provider.gemini`|object||
 |`binds[].listeners[].routes[].backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.provider.vertex`|object||
@@ -882,6 +890,7 @@
 |`binds[].listeners[].routes[].backends[].ai.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].routes[].backends[].ai.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].routes[].backends[].ai.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].routes[].backends[].ai.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].routes[].backends[].ai.policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`binds[].listeners[].routes[].backends[].ai.policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`binds[].listeners[].routes[].backends[].ai.policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -945,10 +954,11 @@
 |`binds[].listeners[].routes[].backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].routes[].backends[].ai.groups`|[]object||
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI`|object||
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -958,6 +968,10 @@
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex`|object||
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.gemini`|object||
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -1092,6 +1106,7 @@
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -1155,6 +1170,7 @@
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].routes[].backends[].aws`|object||
 |`binds[].listeners[].routes[].backends[].aws.agentCore`|object||
 |`binds[].listeners[].routes[].backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -1264,6 +1280,7 @@
 |`binds[].listeners[].routes[].backends[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].routes[].backends[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].routes[].backends[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].routes[].backends[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].routes[].backends[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`binds[].listeners[].routes[].backends[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`binds[].listeners[].routes[].backends[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -1327,6 +1344,7 @@
 |`binds[].listeners[].routes[].backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`binds[].listeners[].routes[].backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`binds[].listeners[].routes[].backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`binds[].listeners[].routes[].backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`binds[].listeners[].tcpRoutes`|[]object|TCP routes attached directly to this listener.|
 |`binds[].listeners[].tcpRoutes[].name`|string|Name identifying this route.|
 |`binds[].listeners[].tcpRoutes[].namespace`|string|Namespace scoping this route.|
@@ -1461,6 +1479,7 @@
 |`binds[].listeners[].policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`binds[].listeners[].policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`binds[].listeners[].policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -1489,6 +1508,7 @@
 |`binds[].listeners[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`binds[].listeners[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`binds[].listeners[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`binds[].listeners[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`binds[].listeners[].policies.extProc`|object|Send request and response data to an external processing service.|
 |`binds[].listeners[].policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`binds[].listeners[].policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -1592,6 +1612,7 @@
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`binds[].listeners[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`binds[].listeners[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`binds[].listeners[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`binds[].listeners[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -1669,6 +1690,7 @@
 |`frontendPolicies.networkExtAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`frontendPolicies.networkExtAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`frontendPolicies.networkExtAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`frontendPolicies.networkExtAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`frontendPolicies.substrateEgressActorResolution`|object|Validate the originating actor before accepting a CONNECT tunnel.|
 |`frontendPolicies.substrateEgressActorResolution.service`|object|Service reference. Service must be defined in the top level services list.|
 |`frontendPolicies.substrateEgressActorResolution.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
@@ -1934,6 +1956,7 @@
 |`policies[].policy.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`policies[].policy.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`policies[].policy.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`policies[].policy.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`policies[].policy.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`policies[].policy.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`policies[].policy.backendTLS.key`|string|Private key file for the client certificate.|
@@ -2084,6 +2107,7 @@
 |`policies[].policy.apiKey.keys[].budgets[].limit.amount`|number||
 |`policies[].policy.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`policies[].policy.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`policies[].policy.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`policies[].policy.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`policies[].policy.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`policies[].policy.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -2127,6 +2151,7 @@
 |`policies[].policy.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`policies[].policy.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`policies[].policy.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`policies[].policy.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`policies[].policy.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`policies[].policy.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`policies[].policy.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -2155,6 +2180,7 @@
 |`policies[].policy.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`policies[].policy.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`policies[].policy.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`policies[].policy.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`policies[].policy.extProc`|object|Send request and response data to an external processing service.|
 |`policies[].policy.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`policies[].policy.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -2342,7 +2368,7 @@
 |`backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`backends[].ai`|object||
 |`backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`backends[].ai.provider.openAI`|object||
 |`backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -2352,6 +2378,10 @@
 |`backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`backends[].ai.provider.codex`|object||
+|`backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`backends[].ai.provider.gemini`|object||
 |`backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`backends[].ai.provider.vertex`|object||
@@ -2486,6 +2516,7 @@
 |`backends[].ai.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`backends[].ai.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`backends[].ai.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`backends[].ai.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`backends[].ai.policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`backends[].ai.policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`backends[].ai.policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -2549,10 +2580,11 @@
 |`backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`backends[].ai.groups`|[]object||
 |`backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`backends[].ai.groups[].providers[].provider.openAI`|object||
 |`backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -2562,6 +2594,10 @@
 |`backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`backends[].ai.groups[].providers[].provider.codex`|object||
+|`backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`backends[].ai.groups[].providers[].provider.gemini`|object||
 |`backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -2696,6 +2732,7 @@
 |`backends[].ai.groups[].providers[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`backends[].ai.groups[].providers[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`backends[].ai.groups[].providers[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`backends[].ai.groups[].providers[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`backends[].ai.groups[].providers[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`backends[].ai.groups[].providers[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`backends[].ai.groups[].providers[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -2759,6 +2796,7 @@
 |`backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`backends[].aws`|object||
 |`backends[].aws.agentCore`|object||
 |`backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -2866,6 +2904,7 @@
 |`backends[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`backends[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`backends[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`backends[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`backends[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`backends[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`backends[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -2929,6 +2968,7 @@
 |`backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups`|[]object|routeGroups provides a set of route groups used for route delegation. This is an advanced feature<br>primarily used for testing.|
 |`routeGroups[].name`|string|Identifier for this route group, referenced by delegating routes.|
 |`routeGroups[].routes`|[]object|HTTP routes grouped together for delegation and reuse.|
@@ -3087,6 +3127,7 @@
 |`routeGroups[].routes[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups[].routes[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`routeGroups[].routes[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`routeGroups[].routes[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -3237,6 +3278,7 @@
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`routeGroups[].routes[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`routeGroups[].routes[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`routeGroups[].routes[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`routeGroups[].routes[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -3280,6 +3322,7 @@
 |`routeGroups[].routes[].policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routeGroups[].routes[].policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routeGroups[].routes[].policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routeGroups[].routes[].policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routeGroups[].routes[].policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`routeGroups[].routes[].policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`routeGroups[].routes[].policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -3308,6 +3351,7 @@
 |`routeGroups[].routes[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routeGroups[].routes[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routeGroups[].routes[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routeGroups[].routes[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routeGroups[].routes[].policies.extProc`|object|Send request and response data to an external processing service.|
 |`routeGroups[].routes[].policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`routeGroups[].routes[].policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -3495,7 +3539,7 @@
 |`routeGroups[].routes[].backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`routeGroups[].routes[].backends[].ai`|object||
 |`routeGroups[].routes[].backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routeGroups[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routeGroups[].routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI`|object||
 |`routeGroups[].routes[].backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -3505,6 +3549,10 @@
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routeGroups[].routes[].backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routeGroups[].routes[].backends[].ai.provider.codex`|object||
+|`routeGroups[].routes[].backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routeGroups[].routes[].backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routeGroups[].routes[].backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routeGroups[].routes[].backends[].ai.provider.gemini`|object||
 |`routeGroups[].routes[].backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.provider.vertex`|object||
@@ -3639,6 +3687,7 @@
 |`routeGroups[].routes[].backends[].ai.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routeGroups[].routes[].backends[].ai.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routeGroups[].routes[].backends[].ai.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routeGroups[].routes[].backends[].ai.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routeGroups[].routes[].backends[].ai.policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`routeGroups[].routes[].backends[].ai.policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`routeGroups[].routes[].backends[].ai.policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -3702,10 +3751,11 @@
 |`routeGroups[].routes[].backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups[].routes[].backends[].ai.groups`|[]object||
 |`routeGroups[].routes[].backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI`|object||
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -3715,6 +3765,10 @@
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex`|object||
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.gemini`|object||
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -3849,6 +3903,7 @@
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -3912,6 +3967,7 @@
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routeGroups[].routes[].backends[].aws`|object||
 |`routeGroups[].routes[].backends[].aws.agentCore`|object||
 |`routeGroups[].routes[].backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -4021,6 +4077,7 @@
 |`routeGroups[].routes[].backends[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routeGroups[].routes[].backends[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routeGroups[].routes[].backends[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routeGroups[].routes[].backends[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routeGroups[].routes[].backends[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`routeGroups[].routes[].backends[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`routeGroups[].routes[].backends[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -4084,6 +4141,7 @@
 |`routeGroups[].routes[].backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routeGroups[].routes[].backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routeGroups[].routes[].backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routeGroups[].routes[].backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`gateways`|object|gateways defines the entrypoint to the proxy, setting up ports and listeners that features (LLM, MCP, and UI) and routes can attach to.<br>Each gateway defines a port that proxy will listen on, and optionally TLS settings for that port.|
 |`gateways.*.port`|integer|port is the port to listen on for this gateway.|
 |`gateways.*.bindAddress`|string|bindAddress is the IPv4 or IPv6 address to listen on. Use `127.0.0.1` or `::1` for loopback.<br>When omitted, listens on all interfaces (`::` on Unix with IPv6 enabled, otherwise `0.0.0.0`).|
@@ -4191,6 +4249,7 @@
 |`gateways.*.listeners[].extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`gateways.*.listeners[].extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`gateways.*.listeners[].extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`gateways.*.listeners[].extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`gateways.*.listeners[].extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`gateways.*.listeners[].extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`gateways.*.listeners[].extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -4219,6 +4278,7 @@
 |`gateways.*.listeners[].extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`gateways.*.listeners[].extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`gateways.*.listeners[].extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`gateways.*.listeners[].extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`gateways.*.listeners[].extProc`|object|Send request and response data to an external processing service.|
 |`gateways.*.listeners[].extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`gateways.*.listeners[].extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -4322,6 +4382,7 @@
 |`gateways.*.listeners[].apiKey.keys[].budgets[].limit.amount`|number||
 |`gateways.*.listeners[].apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`gateways.*.listeners[].apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`gateways.*.listeners[].apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`gateways.*.listeners[].apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`gateways.*.listeners[].apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`gateways.*.listeners[].apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -4433,6 +4494,7 @@
 |`gateways.*.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`gateways.*.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`gateways.*.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`gateways.*.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`gateways.*.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`gateways.*.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`gateways.*.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -4461,6 +4523,7 @@
 |`gateways.*.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`gateways.*.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`gateways.*.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`gateways.*.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`gateways.*.extProc`|object|Send request and response data to an external processing service.|
 |`gateways.*.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`gateways.*.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -4564,6 +4627,7 @@
 |`gateways.*.apiKey.keys[].budgets[].limit.amount`|number||
 |`gateways.*.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`gateways.*.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`gateways.*.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`gateways.*.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`gateways.*.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`gateways.*.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -4733,6 +4797,7 @@
 |`routes[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routes[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`routes[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`routes[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -4883,6 +4948,7 @@
 |`routes[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`routes[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`routes[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`routes[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`routes[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`routes[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`routes[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -4926,6 +4992,7 @@
 |`routes[].policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routes[].policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routes[].policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routes[].policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routes[].policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`routes[].policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`routes[].policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -4954,6 +5021,7 @@
 |`routes[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routes[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routes[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routes[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routes[].policies.extProc`|object|Send request and response data to an external processing service.|
 |`routes[].policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`routes[].policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -5141,7 +5209,7 @@
 |`routes[].backends[].mcp.server.instructions`|string|Overrides the gateway preamble prepended to merged upstream instructions.<br>Defaults to a generic gateway description when unset.|
 |`routes[].backends[].ai`|object||
 |`routes[].backends[].ai.name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routes[].backends[].ai.provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routes[].backends[].ai.provider.openAI`|object||
 |`routes[].backends[].ai.provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routes[].backends[].ai.provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -5151,6 +5219,10 @@
 |`routes[].backends[].ai.provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routes[].backends[].ai.provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routes[].backends[].ai.provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routes[].backends[].ai.provider.codex`|object||
+|`routes[].backends[].ai.provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routes[].backends[].ai.provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routes[].backends[].ai.provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routes[].backends[].ai.provider.gemini`|object||
 |`routes[].backends[].ai.provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routes[].backends[].ai.provider.vertex`|object||
@@ -5285,6 +5357,7 @@
 |`routes[].backends[].ai.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routes[].backends[].ai.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routes[].backends[].ai.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routes[].backends[].ai.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routes[].backends[].ai.policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`routes[].backends[].ai.policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`routes[].backends[].ai.policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -5348,10 +5421,11 @@
 |`routes[].backends[].ai.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].backends[].ai.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].backends[].ai.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].backends[].ai.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routes[].backends[].ai.groups`|[]object||
 |`routes[].backends[].ai.groups[].providers`|[]object|LLM providers in this group, load balanced together.|
 |`routes[].backends[].ai.groups[].providers[].name`|string|Name identifying this provider, referenced by `llm.models[].provider`.|
-|`routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
+|`routes[].backends[].ai.groups[].providers[].provider`|object|The upstream LLM provider type and its configuration.<br>Exactly one of openAI, codex, gemini, vertex, anthropic, bedrock, azure, copilot, or custom may be set.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI`|object||
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.model`|string|Model ID to send to OpenAI, overriding the model in the client request.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation`|object|Configuration for running OpenAI inline moderation on request input and generated output.|
@@ -5361,6 +5435,10 @@
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.input.mode`|enum|Possible values: `score`, `block`.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output`|object|Policy for generated output moderation.|
 |`routes[].backends[].ai.groups[].providers[].provider.openAI.moderation.policy.output.mode`|enum|Possible values: `score`, `block`.|
+|`routes[].backends[].ai.groups[].providers[].provider.codex`|object||
+|`routes[].backends[].ai.groups[].providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`routes[].backends[].ai.groups[].providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`routes[].backends[].ai.groups[].providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`routes[].backends[].ai.groups[].providers[].provider.gemini`|object||
 |`routes[].backends[].ai.groups[].providers[].provider.gemini.model`|string|Model ID to send to Gemini, overriding the model in the client request.|
 |`routes[].backends[].ai.groups[].providers[].provider.vertex`|object||
@@ -5495,6 +5573,7 @@
 |`routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routes[].backends[].ai.groups[].providers[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routes[].backends[].ai.groups[].providers[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`routes[].backends[].ai.groups[].providers[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`routes[].backends[].ai.groups[].providers[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -5558,6 +5637,7 @@
 |`routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].backends[].ai.groups[].providers[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].backends[].ai.groups[].providers[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].backends[].ai.groups[].providers[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`routes[].backends[].aws`|object||
 |`routes[].backends[].aws.agentCore`|object||
 |`routes[].backends[].aws.agentCore.agentRuntimeArn`|string|ARN of the Bedrock AgentCore runtime (arn:aws:bedrock-agentcore:REGION:ACCOUNT:runtime/ID).|
@@ -5667,6 +5747,7 @@
 |`routes[].backends[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`routes[].backends[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`routes[].backends[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`routes[].backends[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`routes[].backends[].policies.authorization`|object|Authorize incoming requests after this backend is selected.<br>Runs before backend authentication and before backend request modifications,<br>such as URL rewrites, header modifiers, and transformations.|
 |`routes[].backends[].policies.authorization.rules`|[]object|CEL authorization rules to evaluate for a request.|
 |`routes[].backends[].policies.authorization.rules[].allow`|string|Allow the request when this CEL expression is true.|
@@ -5730,6 +5811,7 @@
 |`routes[].backends[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`routes[].backends[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`routes[].backends[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`routes[].backends[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`tcpRoutes`|[]object|tcpRoutes defines TCP routes attached to one or more named TCP/TLS gateways.|
 |`tcpRoutes[].gateways`|string|gateways attaches this route to named TCP/TLS gateways or gateway listeners.<br>This can take the form of `<gateway-name>` or `<gateway-name>/<listener-name>` to attach to a specific listener within a gateway.<br>If unset, the 'default' gateway will be used.|
 |`tcpRoutes[].name`|string|Name identifying this route.|
@@ -5817,6 +5899,10 @@
 |`llm.providers[].params.tokenize`|boolean|Whether to tokenize the request before forwarding it upstream.|
 |`llm.providers[].provider`|object|provider of the LLM we are connecting to.|
 |`llm.providers[].provider.reference`|string||
+|`llm.providers[].provider.codex`|object||
+|`llm.providers[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`llm.providers[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`llm.providers[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`llm.providers[].provider.custom`|object||
 |`llm.providers[].provider.custom.model`|string|Model ID to send to the provider, overriding the model in the client request.|
 |`llm.providers[].provider.custom.providerOverride`|string|Provider identity for cost-catalog lookup and telemetry. Built-in named providers<br>(cohere, mistral, ...) set this so their cost resolves under the right catalog key;<br>a bare custom provider may set it to match a catalog entry. Falls back to "custom".|
@@ -5913,6 +5999,10 @@
 |`llm.models[].params.tokenize`|boolean|Whether to tokenize the request before forwarding it upstream.|
 |`llm.models[].provider`|object|provider of the LLM we are connecting too|
 |`llm.models[].provider.reference`|string||
+|`llm.models[].provider.codex`|object||
+|`llm.models[].provider.codex.model`|string|Model ID to send to ChatGPT Codex, overriding the model in the client request.|
+|`llm.models[].provider.codex.accountIdOverride`|string|Optional `chatgpt-account-id` header that always overwrites any caller-supplied value.|
+|`llm.models[].provider.codex.defaultAccountId`|string|Optional fallback `chatgpt-account-id` header sent when the caller did not supply one.|
 |`llm.models[].provider.custom`|object||
 |`llm.models[].provider.custom.model`|string|Model ID to send to the provider, overriding the model in the client request.|
 |`llm.models[].provider.custom.providerOverride`|string|Provider identity for cost-catalog lookup and telemetry. Built-in named providers<br>(cohere, mistral, ...) set this so their cost resolves under the right catalog key;<br>a bare custom provider may set it to match a catalog entry. Falls back to "custom".|
@@ -6029,6 +6119,7 @@
 |`llm.virtualModels[].routing.callout.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`llm.virtualModels[].routing.callout.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`llm.virtualModels[].routing.callout.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`llm.virtualModels[].routing.callout.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`llm.policies`|object|policies defines policies for handling incoming requests, before a model is selected|
 |`llm.policies.oidc`|object|Authenticate browser requests with OIDC authorization code flow.|
 |`llm.policies.oidc.issuer`|string|Issuer used for discovery and ID token validation.|
@@ -6116,6 +6207,7 @@
 |`llm.policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`llm.policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`llm.policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`llm.policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`llm.policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`llm.policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`llm.policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -6144,6 +6236,7 @@
 |`llm.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`llm.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`llm.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`llm.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`llm.policies.extProc`|object|Send request and response data to an external processing service.|
 |`llm.policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`llm.policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -6247,6 +6340,7 @@
 |`llm.policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`llm.policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`llm.policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`llm.policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`llm.policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`llm.policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`llm.policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -6479,6 +6573,7 @@
 |`mcp.policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`mcp.policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`mcp.policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`mcp.policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`mcp.policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`mcp.policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`mcp.policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -6629,6 +6724,7 @@
 |`mcp.policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`mcp.policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`mcp.policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`mcp.policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`mcp.policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`mcp.policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`mcp.policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -6672,6 +6768,7 @@
 |`mcp.policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`mcp.policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`mcp.policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`mcp.policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`mcp.policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`mcp.policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`mcp.policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -6700,6 +6797,7 @@
 |`mcp.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`mcp.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`mcp.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`mcp.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`mcp.policies.extProc`|object|Send request and response data to an external processing service.|
 |`mcp.policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`mcp.policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -7012,6 +7110,7 @@
 |`mcp.endpoints[].policies.ai.promptCaching.minTokens`|integer|Minimum prompt size required before cache markers are added.|
 |`mcp.endpoints[].policies.ai.promptCaching.cacheMessageOffset`|integer|Message offset used when choosing where to place cache markers.|
 |`mcp.endpoints[].policies.ai.routes`|object|Route type overrides selected by request path suffix.|
+|`mcp.endpoints[].policies.ai.allowResponsesWebsocket`|boolean|Allow Responses API WebSocket upgrades on routes governed by this policy.|
 |`mcp.endpoints[].policies.backendTLS`|object|TLS settings used when connecting to the backend.|
 |`mcp.endpoints[].policies.backendTLS.cert`|string|Client certificate file to present to the backend.|
 |`mcp.endpoints[].policies.backendTLS.key`|string|Private key file for the client certificate.|
@@ -7162,6 +7261,7 @@
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`mcp.endpoints[].policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`mcp.endpoints[].policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`mcp.endpoints[].policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`mcp.endpoints[].policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -7205,6 +7305,7 @@
 |`mcp.endpoints[].policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`mcp.endpoints[].policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`mcp.endpoints[].policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`mcp.endpoints[].policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`mcp.endpoints[].policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`mcp.endpoints[].policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`mcp.endpoints[].policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -7233,6 +7334,7 @@
 |`mcp.endpoints[].policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`mcp.endpoints[].policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`mcp.endpoints[].policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`mcp.endpoints[].policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`mcp.endpoints[].policies.extProc`|object|Send request and response data to an external processing service.|
 |`mcp.endpoints[].policies.extProc.conditional`|[]object|conditional policy entries. An entry without a condition must be the final fallback.|
 |`mcp.endpoints[].policies.extProc.conditional[].service`|object|Service reference. Service must be defined in the top level services list.|
@@ -7458,6 +7560,7 @@
 |`ui.policies.extAuthz.conditional[].cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`ui.policies.extAuthz.conditional[].cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`ui.policies.extAuthz.conditional[].cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`ui.policies.extAuthz.conditional[].cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`ui.policies.extAuthz.service`|object|Service reference. Service must be defined in the top level services list.|
 |`ui.policies.extAuthz.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|
 |`ui.policies.extAuthz.service.port`|integer|Port on the target Service to route to.|
@@ -7486,6 +7589,7 @@
 |`ui.policies.extAuthz.cache.key`|[]string|CEL expressions that make up the cache key. Empty keys are accepted, but do not produce cache hits.|
 |`ui.policies.extAuthz.cache.ttl`|string|CEL expression that returns how long cached results are reused.<br>Must return either a duration or timestamp.|
 |`ui.policies.extAuthz.cache.maxEntries`|integer|Maximum number of results to keep in the cache.|
+|`ui.policies.extAuthz.cache.excludeWhenInjecting`|[]string|Header names that, if injected by an Allow response, prevent caching that response.|
 |`ui.policies.basicAuth`|object|Authenticate incoming requests with Basic Auth credentials from an htpasswd user database.|
 |`ui.policies.basicAuth.htpasswd`|object|User database in htpasswd format. Can be inline or loaded from a file.|
 |`ui.policies.basicAuth.htpasswd.file`|string|Path to a file on disk to load the value from.|
@@ -7512,6 +7616,7 @@
 |`ui.policies.apiKey.keys[].budgets[].limit.amount`|number||
 |`ui.policies.apiKey.keys[].budgets[].window`|object|Rolling window over which usage will be accumulated. If unset, usage accumulates for the<br>lifetime of the budget and is never reset.|
 |`ui.policies.apiKey.keys[].budgets[].window.rolling`|string|Duration of the fixed usage window, for example `1h`, `24h`, or `30d`.<br>Windows are aligned to the Unix epoch rather than starting with the first request: `1h`<br>follows UTC clock hours, `24h` starts at midnight UTC, and `30d` uses consecutive 30-day<br>periods rather than calendar months.|
+|`ui.policies.apiKey.keys[].budgets[].billingMode`|enum|Which credential billing mode this budget charges and enforces (`Paid`, `Seat`, or `All`).<br>Possible values: `Paid`, `Seat`, `All`.|
 |`ui.policies.apiKey.keys[].budgets[].onBudgetExceeded`|enum|Action taken when the budget is exceeded.<br>Possible values: `Audit`, `Block`.|
 |`ui.policies.apiKey.keys[].keyHash`|string|SHA-256 hash of an API key value to accept, in `sha256:<hex>` format.|
 |`ui.policies.apiKey.mode`|enum|Controls whether requests must include a valid API key.<br>Possible values: `strict`, `optional`, `permissive`.|
@@ -7822,6 +7927,24 @@ These types are used by many fields. Fields of these types link here instead of 
 |`<BackendAuth>.crossAppAccess.cache`|object|Response cache configuration. Defaults to an in-memory cache with 8192 entries and a 300s<br>TTL when the token endpoint omits `expires_in`. Set `maxEntries` to 0 to disable.|
 |`<BackendAuth>.crossAppAccess.cache.maxEntries`|integer|Maximum number of token exchange responses to keep in the cache. Set to 0 to disable.|
 |`<BackendAuth>.crossAppAccess.cache.defaultTtl`|string|TTL used when the token endpoint omits `expires_in`. Defaults to 300s.|
+|`<BackendAuth>.subscriptionPassthrough`|object|Forward a caller-supplied or ext_authz-injected OAuth subscription credential upstream.<br>Forward a caller-supplied or ext_authz-injected OAuth subscription token upstream while<br>stripping gateway credentials and classifying the attempt as seat-backed usage.|
+|`<BackendAuth>.subscriptionPassthrough.sourceHeader`|string|Inbound header carrying the upstream subscription token (`x-upstream-authorization` by default).|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation`|object|Where to place the extracted subscription token on the upstream request (`Authorization: Bearer` by default).|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.header`|object|Read the credential from an HTTP header.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.header.name`|string|Header name containing the credential.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.header.prefix`|string|Prefix to remove from the header value before validation, such as `Bearer ` or `Basic `.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.queryParameter`|object|Read the credential from a URL query parameter.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.queryParameter.name`|string|Query parameter name containing the credential.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.cookie`|object|Read the credential from a request cookie.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.cookie.name`|string|Cookie name containing the credential.|
+|`<BackendAuth>.subscriptionPassthrough.targetLocation.expression`|string|Read the credential from a CEL expression evaluated against the incoming request.<br>CEL expression that returns the credential string. This location can extract credentials but cannot insert them.|
+|`<BackendAuth>.subscriptionPassthrough.stripSourceHeader`|boolean|Whether to strip `source_header` before forwarding upstream when distinct from `target_location`.|
+|`<BackendAuth>.subscriptionPassthrough.stripGatewayHeaders`|[]string|Gateway credential headers stripped before upstream dispatch (`x-gateway-key` by default).|
+|`<BackendAuth>.subscriptionPassthrough.requiredPrefix`|string|Optional fail-closed token prefix (e.g. `sk-ant-oat` for Anthropic OAuth subscription tokens).|
+|`<BackendAuth>.subscriptionPassthrough.passthroughHeaders`|[]string|Companion headers preserved across passthrough (for example `chatgpt-account-id`).|
+|`<BackendAuth>.subscriptionPassthrough.requireCredential`|boolean|Fail closed with `401` when no valid subscription credential is present (`true` by default).|
+|`<BackendAuth>.subscriptionPassthrough.poolModeHeader`|string|Internal header optionally set by `ext_authz` to promote billing mode to `seat_pool`.|
+|`<BackendAuth>.subscriptionPassthrough.seatIdHeader`|string|Internal header optionally set by `ext_authz` naming the allocated seat identifier.|
 
 ### `<Guardrails>`
 

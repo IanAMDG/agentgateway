@@ -1102,6 +1102,36 @@
             "noCatalog",
             null
           ]
+        },
+        "credentialMode": {
+          "description": "Billing classification of the credential used for this request (`vaulted_api_key`, `seat_passthrough`, or `seat_pool`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "vaulted_api_key",
+            "seat_passthrough",
+            "seat_pool",
+            null
+          ]
+        },
+        "seatId": {
+          "description": "Optional pool seat identifier when `ext_authz` supplied a pooled seat (`seat_pool`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spilledOver": {
+          "description": "Whether a 429/failure on a subscription seat spilled over to a vaulted API key fallback.",
+          "type": "boolean",
+          "default": false
+        },
+        "seatSkipped": {
+          "description": "Whether a subscription-capable backend skipped the seat tier on the first attempt\nand landed directly on a non-seat provider.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false,

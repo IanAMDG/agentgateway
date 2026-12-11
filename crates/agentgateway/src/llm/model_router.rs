@@ -872,6 +872,81 @@ impl ModelRouter {
 			llm_policy: model.policies.llm.clone(),
 		}))
 	}
+
+	/// Inspects all concrete model routes and static failover virtual model targets in `binds`
+	/// to determine whether any target backend can use subscription passthrough authentication
+	/// and returns all effective `SubscriptionPassthroughAuth` configurations.
+	pub fn subscription_capabilities(
+		&self,
+		binds: &crate::store::BindStore,
+	) -> (bool, Vec<crate::http::auth::SubscriptionPassthroughAuth>) {
+		self.subscription_capabilities_with_parent(binds, None)
+	}
+
+	/// Same as [`Self::subscription_capabilities`], additionally inheriting `parent_backend_auth`
+	/// from the parent router backend or route when a target backend has no explicit `backendAuth`.
+	pub fn subscription_capabilities_with_parent(
+		&self,
+		binds: &crate::store::BindStore,
+		parent_backend_auth: Option<&crate::http::auth::BackendAuth>,
+	) -> (bool, Vec<crate::http::auth::SubscriptionPassthroughAuth>) {
+		let mut can_use_seat = false;
+		let mut configs = Vec::new();
+		let mut inspect_target =
+			|backend_ref: &RouteBackendReference, extra_policies: &[BackendTrafficPolicy]| {
+				let Some(crate::types::agent::BackendReference::Backend(name)) =
+					backend_ref.target.as_backend_reference()
+				else {
+					return;
+				};
+				let Some(bwp) = binds.backend(&name) else {
+					return;
+				};
+				let policies = binds.backend_policies(
+					bwp.backend.target_ref(),
+					&[
+						&bwp.inline_policies,
+						&backend_ref.inline_policies,
+						extra_policies,
+					],
+					None,
+				);
+				let effective_parent_auth = policies.backend_auth.as_ref().or(parent_backend_auth);
+				match &bwp.backend {
+					crate::types::agent::Backend::AI(n, ai) => {
+						if ai.has_subscription_passthrough_with_parent(binds, n, effective_parent_auth) {
+							can_use_seat = true;
+						}
+						configs.extend(ai.subscription_auth_configs_with_parent(
+							binds,
+							n,
+							effective_parent_auth,
+						));
+					},
+					_ => {
+						if let Some(crate::http::auth::BackendAuth {
+							kind: Some(crate::http::auth::BackendAuthKind::SubscriptionPassthrough(cfg)),
+							..
+						}) = effective_parent_auth
+						{
+							can_use_seat = true;
+							configs.push((**cfg).clone());
+						}
+					},
+				}
+			};
+
+		for model in &self.models {
+			inspect_target(&model.backend, &model.backend_policies);
+		}
+		for virtual_model in &self.virtual_models {
+			if let VirtualModelRouting::Failover { backend, .. } = &virtual_model.routing {
+				inspect_target(backend, &[]);
+			}
+		}
+
+		(can_use_seat, configs)
+	}
 }
 
 fn model_not_found_response() -> Response {
@@ -2719,5 +2794,149 @@ mod tests {
 		] {
 			assert_eq!(classify_route(path), None, "{path}");
 		}
+	}
+
+	#[tokio::test]
+	async fn responses_websocket_returns_method_not_allowed_even_with_query_model() {
+		let router = ModelRouter::new(vec![], vec![]);
+		let client = crate::test_helpers::policy_client();
+		let mut req = ::http::Request::builder()
+			.method(::http::Method::GET)
+			.uri("http://example.com/v1/responses?model=gpt-5")
+			.header(::http::header::CONNECTION, "Upgrade")
+			.header(::http::header::UPGRADE, "websocket")
+			.body(http::Body::empty())
+			.expect("valid websocket request");
+
+		let ResolveResult::Rejected(reason, resp) = router
+			.resolve(&mut req, &llm::catalog::ModelCatalog::default(), &client)
+			.await
+		else {
+			panic!("expected 405 rejection for Responses WebSocket upgrade");
+		};
+		assert!(matches!(reason, ProxyResponseReason::InvalidRequest));
+		assert_eq!(resp.status(), ::http::StatusCode::METHOD_NOT_ALLOWED);
+		assert_eq!(
+			resp
+				.headers()
+				.get(::http::header::ALLOW)
+				.and_then(|v| v.to_str().ok()),
+			Some("POST")
+		);
+		let body = http::read_body_with_limit(resp.into_body(), 4096)
+			.await
+			.expect("error body");
+		let parsed: Value = serde_json::from_slice(&body).expect("error JSON");
+		assert_eq!(parsed["error"]["code"], "websocket_not_supported");
+	}
+
+	#[test]
+	fn model_router_subscription_capabilities_distinguishes_vault_and_seat_targets() {
+		use secrecy::SecretString;
+
+		use crate::http::auth::{BackendAuth, BackendAuthKind, SubscriptionPassthroughAuth};
+		use crate::store::BindStore;
+		use crate::types::agent::{Backend, BackendWithPolicies, ResourceName};
+		use crate::types::loadbalancer::EndpointSet;
+
+		let vault_provider = llm::NamedAIProvider {
+			name: "openai-vault".into(),
+			provider: llm::AIProvider::OpenAI(llm::openai::Provider {
+				model_override: Some("gpt-5".into()),
+				moderation: None,
+			}),
+			provider_backend: None,
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::Key {
+					value: SecretString::from("sk-vault".to_owned()).into(),
+					location: None,
+				},
+			))],
+		};
+		let vault_backend = Backend::AI(
+			ResourceName::new("vault-be".into(), "default".into()),
+			llm::AIBackend::new(EndpointSet::new(vec![vec![(
+				"openai-vault".into(),
+				vault_provider,
+			)]])),
+		);
+
+		let custom_source = ::http::HeaderName::from_static("x-router-seat-token");
+		let seat_provider = llm::NamedAIProvider {
+			name: "codex-seat".into(),
+			provider: llm::AIProvider::Codex(llm::codex::Provider {
+				model_override: Some("gpt-5".into()),
+				account_id_override: None,
+				default_account_id: None,
+			}),
+			provider_backend: None,
+			host_override: None,
+			path_override: None,
+			path_prefix: None,
+			tokenize: false,
+			inline_policies: vec![BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::SubscriptionPassthrough(Box::new(SubscriptionPassthroughAuth {
+					source_header: custom_source.clone(),
+					..Default::default()
+				})),
+			))],
+		};
+		let seat_backend = Backend::AI(
+			ResourceName::new("seat-be".into(), "default".into()),
+			llm::AIBackend::new(EndpointSet::new(vec![vec![(
+				"codex-seat".into(),
+				seat_provider,
+			)]])),
+		);
+
+		let mut binds = BindStore::default();
+		binds.insert_backend(
+			vault_backend.name(),
+			BackendWithPolicies::from(vault_backend),
+		);
+		binds.insert_backend(seat_backend.name(), BackendWithPolicies::from(seat_backend));
+
+		let make_model_route = |model_name: &str, backend_key: &str| ModelRoute {
+			discovery: None,
+			id: None,
+			route_key: None,
+			name: model_name.to_string(),
+			created: 0,
+			visibility: ModelVisibility::Public,
+			header_matches: vec![],
+			backend: RouteBackendReference {
+				weight: 1,
+				target: crate::types::agent::BackendReference::Backend(backend_key.into()).into(),
+				inline_policies: vec![],
+			},
+			policies: ModelRoutePolicies {
+				passthrough: None,
+				llm: Arc::default(),
+				authorization: None,
+			},
+			backend_policies: vec![],
+		};
+
+		let vault_only_router =
+			ModelRouter::new(vec![make_model_route("gpt-5", "default/vault-be")], vec![]);
+		let (can_use_seat, configs) = vault_only_router.subscription_capabilities(&binds);
+		assert!(!can_use_seat);
+		assert!(configs.is_empty());
+
+		let mixed_router = ModelRouter::new(
+			vec![
+				make_model_route("gpt-5", "default/vault-be"),
+				make_model_route("codex-5", "default/seat-be"),
+			],
+			vec![],
+		);
+		let (can_use_seat, configs) = mixed_router.subscription_capabilities(&binds);
+		assert!(can_use_seat);
+		assert_eq!(configs.len(), 1);
+		assert_eq!(configs[0].source_header, custom_source);
 	}
 }
