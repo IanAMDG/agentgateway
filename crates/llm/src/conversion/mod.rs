@@ -10,6 +10,7 @@ pub mod namespace_tools;
 pub mod openai_compat;
 pub mod responses;
 pub mod systemone;
+pub mod upstream_error;
 pub mod vertex;
 pub mod vertex_gemini;
 

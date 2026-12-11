@@ -2870,7 +2870,13 @@ fn openai_completions_error_translates_to_messages_client() {
 		br#"{"error":{"message":"bad request","type":"invalid_request_error","param":null,"code":400}}"#,
 	);
 	let translated = provider
-		.process_error(&req, ::http::StatusCode::BAD_REQUEST, &error, None)
+		.process_error(
+			&req,
+			::http::StatusCode::BAD_REQUEST,
+			&mut HeaderMap::new(),
+			&error,
+			None,
+		)
 		.expect("OpenAI error should translate to messages error");
 	let body: Value = serde_json::from_slice(&translated).expect("translated error should be JSON");
 
@@ -2960,7 +2966,13 @@ fn custom_messages_error_translates_to_completions_client() {
 		br#"{"type":"error","error":{"type":"invalid_request_error","message":"bad request"}}"#,
 	);
 	let translated = provider
-		.process_error(&req, ::http::StatusCode::BAD_REQUEST, &error, None)
+		.process_error(
+			&req,
+			::http::StatusCode::BAD_REQUEST,
+			&mut HeaderMap::new(),
+			&error,
+			None,
+		)
 		.expect("Anthropic error should translate to completions error");
 	let body: Value = serde_json::from_slice(&translated).expect("translated error should be JSON");
 
@@ -2985,7 +2997,13 @@ fn foundry_claude_messages_error_uses_anthropic_shape() {
 		br#"{"type":"error","error":{"type":"invalid_request_error","message":"bad request"}}"#,
 	);
 	let translated = provider
-		.process_error(&req, ::http::StatusCode::BAD_REQUEST, &error, None)
+		.process_error(
+			&req,
+			::http::StatusCode::BAD_REQUEST,
+			&mut HeaderMap::new(),
+			&error,
+			None,
+		)
 		.expect("Foundry Claude messages error should stay Anthropic-shaped");
 	let body: Value = serde_json::from_slice(&translated).expect("translated error should be JSON");
 
@@ -5569,6 +5587,225 @@ async fn codex_responses_websocket_upgrade_proxy() {
 	assert!(upstream_head.contains("authorization: bearer eyj-ws-seat\r\n"));
 	assert!(upstream_head.contains("chatgpt-account-id: acct-ws\r\n"));
 	assert!(!upstream_head.contains("x-gateway-key:"));
+}
+
+/// What a client sees when an AI backend's upstream answers a translated chat request with an
+/// error, plus the selected endpoint's health afterwards.
+struct TranslatedUpstreamError {
+	status: ::http::StatusCode,
+	content_type: Option<String>,
+	body: Value,
+	consecutive_failures: u64,
+	times_ejected: u64,
+}
+
+/// Send one non-streaming chat request through an AI backend whose only upstream answers every
+/// call with `upstream_status` and `upstream_body`.
+async fn send_through_failing_upstream(
+	provider: AIProvider,
+	inline_policies: Vec<crate::types::agent::BackendTrafficPolicy>,
+	client_path: &str,
+	request_body: Value,
+	upstream_status: u16,
+	upstream_body: &'static [u8],
+	upstream_content_type: Option<&'static str>,
+) -> TranslatedUpstreamError {
+	use crate::proxy::request_builder::RequestBuilder;
+	use crate::test_helpers::proxymock::{
+		BIND_KEY, basic_named_route, setup_proxy_test, simple_bind,
+	};
+	use crate::types::agent::{Backend, ResourceName};
+	use crate::types::loadbalancer::EndpointSet;
+
+	let upstream = wiremock::MockServer::start().await;
+	let mut template = wiremock::ResponseTemplate::new(upstream_status).set_body_bytes(upstream_body);
+	if let Some(content_type) = upstream_content_type {
+		template = template.insert_header("content-type", content_type);
+	}
+	wiremock::Mock::given(wiremock::matchers::method("POST"))
+		.respond_with(template)
+		.mount(&upstream)
+		.await;
+
+	let provider = NamedAIProvider {
+		name: "upstream".into(),
+		provider,
+		provider_backend: Some(SimpleBackendReference::Backend(strng::format!(
+			"/{}",
+			upstream.address()
+		))),
+		host_override: None,
+		path_override: None,
+		path_prefix: None,
+		tokenize: false,
+		inline_policies,
+	};
+	let providers = EndpointSet::new(vec![vec![("upstream".into(), provider)]]);
+	let endpoint = providers
+		.find_endpoint(|p, info| (p.name.as_str() == "upstream").then(|| info.clone()))
+		.unwrap();
+	let t = setup_proxy_test("{}")
+		.unwrap()
+		.with_backend(*upstream.address())
+		.with_bind(simple_bind())
+		.with_raw_backend(
+			Backend::AI(
+				ResourceName::new("llm".into(), "".into()),
+				AIBackend::new(providers),
+			)
+			.into(),
+		)
+		.with_route(basic_named_route(strng::literal!("/llm")));
+
+	let hdrs = ::http::HeaderMap::from_iter([
+		(
+			::http::header::CONTENT_TYPE,
+			::http::HeaderValue::from_static("application/json"),
+		),
+		(
+			::http::HeaderName::from_static("x-upstream-authorization"),
+			::http::HeaderValue::from_static("Bearer eyJ-seat"),
+		),
+	]);
+	let res = RequestBuilder::new(::http::Method::POST, &format!("http://lo{client_path}"))
+		.headers(hdrs)
+		.body(Body::from(serde_json::to_vec(&request_body).unwrap()))
+		.send(t.serve_http(BIND_KEY))
+		.await
+		.unwrap();
+	assert_eq!(
+		upstream.received_requests().await.unwrap().len(),
+		1,
+		"the request must reach the upstream"
+	);
+	let status = res.status();
+	let content_type = res
+		.headers()
+		.get(::http::header::CONTENT_TYPE)
+		.and_then(|v| v.to_str().ok())
+		.map(str::to_string);
+	let body = crate::http::read_body_with_limit(res.into_body(), 64 * 1024)
+		.await
+		.unwrap();
+	// A body that is not JSON is kept as a string so assertions show what the client received.
+	let body = serde_json::from_slice::<Value>(&body)
+		.unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+	TranslatedUpstreamError {
+		status,
+		content_type,
+		body,
+		consecutive_failures: endpoint.consecutive_failures(),
+		times_ejected: endpoint.times_ejected(),
+	}
+}
+
+/// A Codex backend serving Anthropic Messages clients, with seat-passthrough credentials.
+async fn messages_client_through_codex(
+	upstream_status: u16,
+	upstream_body: &'static [u8],
+	upstream_content_type: Option<&'static str>,
+) -> TranslatedUpstreamError {
+	use crate::http::auth::{BackendAuth, BackendAuthKind};
+	use crate::types::agent::BackendTrafficPolicy;
+
+	send_through_failing_upstream(
+		AIProvider::Codex(codex::Provider {
+			model_override: None,
+			account_id_override: Some(strng::literal!("acct-seat")),
+			default_account_id: None,
+		}),
+		vec![
+			BackendTrafficPolicy::BackendAuth(BackendAuth::new(
+				BackendAuthKind::SubscriptionPassthrough(Box::default()),
+			)),
+			BackendTrafficPolicy::AI(Arc::new(
+				serde_json::from_value(json!({ "routes": { "/v1/messages": "messages" } })).unwrap(),
+			)),
+		],
+		"/v1/messages",
+		json!({
+			"model": "gpt-5",
+			"max_tokens": 64,
+			"messages": [{"role": "user", "content": "hello"}],
+		}),
+		upstream_status,
+		upstream_body,
+		upstream_content_type,
+	)
+	.await
+}
+
+fn assert_anthropic_error(resp: &TranslatedUpstreamError, error_type: &str, message: &str) {
+	assert_eq!(
+		resp.body,
+		json!({"type": "error", "error": {"type": error_type, "message": message}}),
+	);
+	assert_eq!(resp.content_type.as_deref(), Some("application/json"));
+}
+
+#[tokio::test]
+async fn messages_client_gets_upstream_status_for_fastapi_detail_error_from_codex() {
+	let resp = messages_client_through_codex(
+		400,
+		br#"{"detail":"Stream must be set to true"}"#,
+		Some("application/json"),
+	)
+	.await;
+	// The upstream's own 4xx reaches the client, and a client-caused 4xx is not recorded as a
+	// provider failure.
+	assert_eq!(
+		(resp.status, resp.consecutive_failures, resp.times_ejected),
+		(::http::StatusCode::BAD_REQUEST, 0, 0)
+	);
+	assert_anthropic_error(&resp, "invalid_request_error", "Stream must be set to true");
+}
+
+#[tokio::test]
+async fn messages_client_gets_upstream_status_for_non_json_error_from_codex() {
+	let resp =
+		messages_client_through_codex(503, b"upstream connect error\n", Some("text/plain")).await;
+	assert_eq!(resp.status, ::http::StatusCode::SERVICE_UNAVAILABLE);
+	assert_anthropic_error(&resp, "api_error", "upstream connect error");
+}
+
+#[tokio::test]
+async fn messages_client_gets_upstream_status_for_empty_error_from_codex() {
+	let resp = messages_client_through_codex(404, b"", None).await;
+	assert_eq!(resp.status, ::http::StatusCode::NOT_FOUND);
+	assert_anthropic_error(
+		&resp,
+		"not_found_error",
+		"upstream returned HTTP 404 Not Found",
+	);
+}
+
+#[tokio::test]
+async fn completions_client_gets_upstream_status_for_unrecognized_error_from_gemini() {
+	let resp = send_through_failing_upstream(
+		AIProvider::Gemini(gemini::Provider {
+			model_override: None,
+		}),
+		vec![],
+		"/v1/chat/completions",
+		json!({
+			"model": "gemini-2.5-flash",
+			"messages": [{"role": "user", "content": "hello"}],
+		}),
+		422,
+		br#"{"detail":[{"loc":["body","contents"],"msg":"field required"}]}"#,
+		Some("application/json"),
+	)
+	.await;
+	assert_eq!(resp.status, ::http::StatusCode::UNPROCESSABLE_ENTITY);
+	assert_eq!(
+		resp.body,
+		json!({"error": {
+			"message": "field required",
+			"type": "invalid_request_error",
+			"param": null,
+			"code": null,
+		}}),
+	);
 }
 
 #[tokio::test]

@@ -284,7 +284,7 @@ impl CanonicalImage {
 fn error_message(bytes: &[u8]) -> String {
 	serde_json::from_slice::<bedrock::ConverseErrorResponse>(bytes)
 		.map(|res| res.message)
-		.unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+		.unwrap_or_else(|_| super::upstream_error::extract_error_message(bytes).unwrap_or_default())
 }
 
 /// Translate a Bedrock error body into the OpenAI-shaped error envelope clients expect.

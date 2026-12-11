@@ -1238,7 +1238,13 @@ async fn gemini_decisions_converts_both_client_formats() {
 		}
 		let error = bytes::Bytes::from_static(br#"{"error":{"code":"safety","message":"blocked"}}"#);
 		let error = provider
-			.process_error(&llm_request, ::http::StatusCode::BAD_REQUEST, &error, None)
+			.process_error(
+				&llm_request,
+				::http::StatusCode::BAD_REQUEST,
+				&mut ::http::HeaderMap::new(),
+				&error,
+				None,
+			)
 			.unwrap();
 		let error: Value = serde_json::from_slice(&error).unwrap();
 		if path.ends_with("systemone") {

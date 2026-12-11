@@ -3114,6 +3114,7 @@ impl AIProvider {
 			let body = self.process_error(
 				&req,
 				parts.status,
+				&mut parts.headers,
 				&bytes,
 				model_catalog.map(|c| c.as_handle()),
 			)?;
@@ -3267,6 +3268,7 @@ impl AIProvider {
 			let body = self.process_error(
 				&req,
 				parts.status,
+				&mut parts.headers,
 				&bytes,
 				model_catalog.map(|c| c.as_handle()),
 			)?;
@@ -3341,6 +3343,7 @@ impl AIProvider {
 			let body = self.process_error(
 				&req,
 				parts.status,
+				&mut parts.headers,
 				&bytes,
 				model_catalog.map(|c| c.as_handle()),
 			)?;
@@ -3394,6 +3397,7 @@ impl AIProvider {
 			let body = self.process_error(
 				&req,
 				parts.status,
+				&mut parts.headers,
 				&bytes,
 				model_catalog.map(|c| c.as_handle()),
 			)?;
@@ -3866,7 +3870,42 @@ impl AIProvider {
 		Ok(())
 	}
 
+	/// Translate an upstream error response body into the client's error format. The upstream status
+	/// is kept. When the body is not in the shape the provider's translator reads (another JSON
+	/// shape, not JSON, or empty), the client still gets an error envelope in its own format carrying
+	/// the upstream's message, rather than a gateway 5xx.
 	fn process_error(
+		&self,
+		req: &LLMRequest,
+		status: ::http::StatusCode,
+		headers: &mut ::http::HeaderMap,
+		bytes: &Bytes,
+		catalog: agent_llm::model_catalog::Catalog<'_>,
+	) -> Result<Bytes, AIError> {
+		let err = match self.translate_error_body(req, status, bytes, catalog) {
+			Ok(body) => return Ok(body),
+			// The body could not be read as the provider's error shape.
+			Err(err @ (AIError::ResponseParsing(_) | AIError::InvalidResponse(_))) => err,
+			Err(err) => return Err(err),
+		};
+		let Some(shape) = conversion::upstream_error::ClientErrorShape::for_input(req.input_format)
+		else {
+			return Ok(bytes.clone());
+		};
+		debug!(
+			%status,
+			error = %err,
+			"upstream error body is not in the provider's error shape; rendering it in the client's error format"
+		);
+		let body = conversion::upstream_error::render(shape, status, bytes)?;
+		headers.insert(
+			header::CONTENT_TYPE,
+			::http::HeaderValue::from_static("application/json"),
+		);
+		Ok(body)
+	}
+
+	fn translate_error_body(
 		&self,
 		req: &LLMRequest,
 		status: ::http::StatusCode,

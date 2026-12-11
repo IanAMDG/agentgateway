@@ -2216,6 +2216,196 @@ data: {"type":"message_stop"}
 		assert!(!llm_response.inter_chunk_latencies.is_empty());
 		assert!(llm_response.first_token.is_some());
 	}
+
+	/// Counts events at WARN or above emitted on the current thread while it is the default.
+	#[derive(Clone, Default)]
+	struct WarningCounter(Arc<Mutex<Vec<String>>>);
+
+	impl tracing::Subscriber for WarningCounter {
+		fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+			true
+		}
+		fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+			tracing::span::Id::from_u64(1)
+		}
+		fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+		fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+		fn event(&self, event: &tracing::Event<'_>) {
+			if *event.metadata().level() <= tracing::Level::WARN {
+				struct Message(String);
+				impl tracing::field::Visit for Message {
+					fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+						self.0.push_str(&format!("{value:?} "));
+					}
+				}
+				let mut message = Message(String::new());
+				event.record(&mut message);
+				self.0.lock().unwrap().push(message.0);
+			}
+		}
+		fn enter(&self, _: &tracing::span::Id) {}
+		fn exit(&self, _: &tracing::span::Id) {}
+	}
+
+	/// Translate a Responses SSE stream to a Messages stream, returning the client bytes, the
+	/// recorded response usage, and any warnings logged during translation.
+	async fn translate_responses_stream_to_messages(
+		input: String,
+	) -> (Bytes, LLMResponse, Vec<String>) {
+		let warnings = WarningCounter::default();
+		let _guard = tracing::subscriber::set_default(warnings.clone());
+		let info = Arc::new(Mutex::new(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Messages,
+				cache_convention: CacheTokenConvention::pending(),
+				request_model: strng::literal!("input-model"),
+				streaming: true,
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+		let reporter = TestStreamingReporter { info: info.clone() };
+		let body = crate::conversion::responses::from_messages::translate_stream(
+			agent_http::Body::from(input),
+			1024 * 1024,
+			StreamingUsageGuard::new(Box::new(reporter)),
+			crate::LogContentFields::default(),
+		);
+		let bytes = body.collect().await.unwrap().to_bytes();
+		let response = info.lock().unwrap().response.clone();
+		let warnings = warnings.0.lock().unwrap().clone();
+		(bytes, response, warnings)
+	}
+
+	/// Insert `extra` SSE events after the event at `after` (0-based) in an SSE stream.
+	fn insert_sse_events(stream: &str, after: usize, extra: &[&str]) -> String {
+		let mut events: Vec<String> = stream
+			.split("\n\n")
+			.filter(|e| !e.trim().is_empty())
+			.map(str::to_string)
+			.collect();
+		for (i, event) in extra.iter().enumerate() {
+			events.insert(after + 1 + i, (*event).to_string());
+		}
+		events.join("\n\n") + "\n\n"
+	}
+
+	#[tokio::test]
+	async fn responses_to_messages_stream_skips_unrecognized_event_types_quietly() {
+		let fixture = fs::read_to_string(fixture_path("response/responses/stream.json"))
+			.expect("failed to read streaming input file");
+		let (baseline, baseline_usage, baseline_warnings) =
+			translate_responses_stream_to_messages(fixture.clone()).await;
+		assert!(baseline_warnings.is_empty(), "{baseline_warnings:?}");
+		assert_eq!(baseline_usage.input_tokens, Some(12));
+
+		// `response.metadata` (sent by the Codex backend) right after `response.created`, plus
+		// invented event types between content events and just before `response.completed`.
+		let with_unrecognized = insert_sse_events(
+			&fixture,
+			0,
+			&[
+				"event: response.metadata\ndata: {\"type\":\"response.metadata\",\"sequence_number\":1,\"metadata\":{\"turn\":\"abc\"}}",
+			],
+		);
+		let with_unrecognized = insert_sse_events(
+			&with_unrecognized,
+			3,
+			&["data: {\"type\":\"response.vendor_annotation\",\"note\":{\"nested\":[1,2,3]}}"],
+		);
+		let completed_at = with_unrecognized
+			.split("\n\n")
+			.filter(|e| !e.trim().is_empty())
+			.position(|e| e.contains("\"type\":\"response.completed\""))
+			.unwrap();
+		let with_unrecognized = insert_sse_events(
+			&with_unrecognized,
+			completed_at - 1,
+			&[
+				"event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"primary\":{\"used_percent\":3}}",
+			],
+		);
+		let (translated, usage, warnings) =
+			translate_responses_stream_to_messages(with_unrecognized).await;
+
+		assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+		assert_eq!(
+			std::str::from_utf8(&translated).unwrap(),
+			std::str::from_utf8(&baseline).unwrap()
+		);
+		assert_eq!(usage.input_tokens, baseline_usage.input_tokens);
+		assert_eq!(usage.output_tokens, baseline_usage.output_tokens);
+		assert_eq!(usage.total_tokens, baseline_usage.total_tokens);
+		assert_eq!(
+			usage.cached_input_tokens,
+			baseline_usage.cached_input_tokens
+		);
+		assert_eq!(
+			usage.cache_creation_input_tokens,
+			baseline_usage.cache_creation_input_tokens
+		);
+		assert_eq!(usage.reasoning_tokens, baseline_usage.reasoning_tokens);
+		assert_eq!(usage.response_id, baseline_usage.response_id);
+		assert_eq!(usage.finish_reasons, baseline_usage.finish_reasons);
+	}
+
+	#[tokio::test]
+	async fn responses_passthrough_stream_reads_usage_from_unrecognized_event_types() {
+		let info = Arc::new(Mutex::new(LLMInfo::new(
+			LLMRequest {
+				input_format: InputFormat::Responses,
+				cache_convention: CacheTokenConvention::pending(),
+				request_model: strng::literal!("input-model"),
+				streaming: true,
+				..Default::default()
+			},
+			LLMResponse::default(),
+		)));
+		let reporter = TestStreamingReporter { info: info.clone() };
+		let input = concat!(
+			"data: {\"type\":\"response.metadata\",\"metadata\":{\"turn\":\"abc\"}}\n\n",
+			"data: {\"type\":\"vendor.usage_report\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n",
+		);
+		let body = crate::conversion::responses::passthrough_stream(
+			agent_http::Body::from(input),
+			1024 * 1024,
+			StreamingUsageGuard::new(Box::new(reporter)),
+			crate::LogContentFields::default(),
+		);
+		let forwarded = body.collect().await.unwrap().to_bytes();
+		assert_eq!(forwarded, Bytes::from_static(input.as_bytes()));
+		let response = info.lock().unwrap().response.clone();
+		assert_eq!(response.input_tokens, Some(7));
+		assert_eq!(response.output_tokens, Some(3));
+	}
+
+	#[tokio::test]
+	async fn responses_to_messages_stream_still_warns_on_malformed_events() {
+		let fixture = fs::read_to_string(fixture_path("response/responses/stream.json"))
+			.expect("failed to read streaming input file");
+		let (baseline, baseline_usage, _) =
+			translate_responses_stream_to_messages(fixture.clone()).await;
+		let malformed = insert_sse_events(
+			&fixture,
+			0,
+			&[
+				// A known event type with a payload of the wrong shape.
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":5}",
+				// Not JSON.
+				"data: {not json",
+			],
+		);
+		let (translated, usage, warnings) = translate_responses_stream_to_messages(malformed).await;
+		assert_eq!(warnings.len(), 2, "{warnings:?}");
+		assert!(
+			warnings.iter().all(|w| w.contains("Failed to parse")),
+			"{warnings:?}"
+		);
+		// The surrounding events still translate, and usage is still recorded.
+		assert_eq!(translated, baseline);
+		assert_eq!(usage.input_tokens, baseline_usage.input_tokens);
+		assert_eq!(usage.output_tokens, baseline_usage.output_tokens);
+	}
 }
 
 #[test]

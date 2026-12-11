@@ -1557,6 +1557,10 @@ pub mod typed {
 		/// Emitted when an error occurs.
 		#[serde(rename = "error")]
 		ResponseError(openai_responses::ResponseErrorEvent),
+		/// Any event type not listed above (for example `response.metadata` or the Codex backend's
+		/// `codex.*` events). Its payload is discarded; it is never serialized.
+		#[serde(other, skip_serializing)]
+		Unrecognized,
 	}
 }
 
