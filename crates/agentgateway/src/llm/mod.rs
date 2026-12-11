@@ -3892,9 +3892,11 @@ impl AIProvider {
 		else {
 			return Ok(bytes.clone());
 		};
+		const LOGGED_BODY_LIMIT: usize = 1024;
 		debug!(
 			%status,
 			error = %err,
+			body = %String::from_utf8_lossy(&bytes[..bytes.len().min(LOGGED_BODY_LIMIT)]),
 			"upstream error body is not in the provider's error shape; rendering it in the client's error format"
 		);
 		let body = conversion::upstream_error::render(shape, status, bytes)?;
