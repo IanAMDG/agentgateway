@@ -1578,6 +1578,7 @@ impl HTTPProxy {
 		let transport = build_backend_transport(
 			&self.inputs,
 			&backend_call,
+			required_upstream_version(&backend_call, req),
 			req
 				.extensions()
 				.get::<WaypointService>()
@@ -2302,9 +2303,21 @@ pub async fn build_transport(
 	})
 }
 
+/// The upstream HTTP version `req` is pinned to on this backend, if any; see
+/// [`backend::HTTP::required_version`]. `build_backend_transport` narrows the backend TLS ALPN offer
+/// to it, matching the request version set by [`backend::HTTP::apply`].
+fn required_upstream_version(backend_call: &BackendCall, req: &Request) -> Option<::http::Version> {
+	let override_version = backend_call.http_version_override;
+	match backend_call.backend_policies.http.as_ref() {
+		Some(http) => http.required_version(req, override_version),
+		None => backend::HTTP::default().required_version(req, override_version),
+	}
+}
+
 async fn build_backend_transport(
 	inputs: &ProxyInputs,
 	backend_call: &BackendCall,
+	version: Option<::http::Version>,
 	hbone_source: Option<HboneSourceRole>,
 	client_certificate: Option<&http::backendtls::ClientCertificate>,
 ) -> Result<Transport, ProxyError> {
@@ -2323,12 +2336,6 @@ async fn build_backend_transport(
 				"provider client certificate conflicts with the configured backend TLS identity".to_owned(),
 			));
 		}
-		let version = backend_call
-			.backend_policies
-			.http
-			.as_ref()
-			.and_then(|http| http.version)
-			.or(backend_call.http_version_override);
 		let tls = resolve_backend_tls(inputs, tls.clone(), version)?;
 		return build_transport(
 			inputs,
@@ -2347,12 +2354,7 @@ async fn build_backend_transport(
 		hbone_source,
 		backend_call.backend_policies.backend_tls.clone(),
 		backend_call.backend_policies.tunnel.as_ref(),
-		backend_call
-			.backend_policies
-			.http
-			.as_ref()
-			.and_then(|h| h.version)
-			.or(backend_call.http_version_override),
+		version,
 	)
 	.await
 }
@@ -3954,8 +3956,14 @@ async fn make_backend_call(
 	let client_certificate = req
 		.extensions()
 		.get::<http::backendtls::ClientCertificate>();
-	let mut transport =
-		build_backend_transport(&inputs, &backend_call, hbone_source, client_certificate).await?;
+	let mut transport = build_backend_transport(
+		&inputs,
+		&backend_call,
+		required_upstream_version(&backend_call, &req),
+		hbone_source,
+		client_certificate,
+	)
+	.await?;
 	if callout && !matches!(backend, Backend::Service(..)) {
 		transport = inputs
 			.upstream
@@ -8072,6 +8080,231 @@ mod tests {
 					.unwrap();
 			assert!(extra_upstream_bytes.is_empty());
 			assert!(saw_eof);
+		}
+	}
+
+	mod upstream_http_version {
+		use std::convert::Infallible;
+		use std::net::SocketAddr;
+		use std::sync::Arc;
+		use std::time::Duration;
+
+		use ::http::{HeaderValue, StatusCode, Version, header};
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::sync::mpsc;
+
+		use super::ws_upgrade_request;
+		use crate::http::backendtls::{BackendTLS, ResolvedBackendTLS};
+		use crate::test_helpers::proxymock::{
+			BIND_KEY, TestBind, basic_route, setup_proxy_test, simple_bind,
+		};
+		use crate::types::agent::BackendTrafficPolicy;
+
+		const WAIT: Duration = Duration::from_secs(10);
+
+		/// One request as a TLS upstream saw it: the ALPN protocol negotiated on the connection it
+		/// arrived on, plus the request line and upgrade headers as parsed.
+		#[derive(Debug)]
+		struct ObservedRequest {
+			alpn: Option<Vec<u8>>,
+			version: Version,
+			connection: Option<HeaderValue>,
+			upgrade: Option<HeaderValue>,
+		}
+
+		/// Starts a TLS upstream that offers both `h2` and `http/1.1` in ALPN. It answers upgrade
+		/// requests with `101` and then echoes the upgraded stream, answers everything else with
+		/// `200`, and reports every request it receives.
+		async fn spawn_dual_alpn_tls_upstream() -> (SocketAddr, mpsc::UnboundedReceiver<ObservedRequest>)
+		{
+			let key = rcgen::KeyPair::generate().unwrap();
+			let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+				.unwrap()
+				.self_signed(&key)
+				.unwrap();
+			let private_key = rustls_pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+			let mut server_config =
+				rustls::ServerConfig::builder_with_provider(crate::transport::tls::provider())
+					.with_protocol_versions(crate::transport::tls::ALL_TLS_VERSIONS)
+					.unwrap()
+					.with_no_client_auth()
+					.with_single_cert(vec![cert.der().clone()], private_key)
+					.unwrap();
+			server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+			let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			let (observed_tx, observed_rx) = mpsc::unbounded_channel();
+			tokio::spawn(async move {
+				while let Ok((stream, _)) = listener.accept().await {
+					let acceptor = acceptor.clone();
+					let observed_tx = observed_tx.clone();
+					tokio::spawn(async move {
+						let Ok(tls) = acceptor.accept(stream).await else {
+							return;
+						};
+						let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+						let negotiated_h2 = alpn.as_deref() == Some(b"h2".as_slice());
+						let service =
+							hyper::service::service_fn(move |mut req: ::http::Request<hyper::body::Incoming>| {
+								let _ = observed_tx.send(ObservedRequest {
+									alpn: alpn.clone(),
+									version: req.version(),
+									connection: req.headers().get(header::CONNECTION).cloned(),
+									upgrade: req.headers().get(header::UPGRADE).cloned(),
+								});
+								let upgrade = req.headers().get(header::UPGRADE).cloned();
+								if upgrade.is_some() {
+									let on_upgrade = hyper::upgrade::on(&mut req);
+									tokio::spawn(async move {
+										let Ok(upgraded) = on_upgrade.await else {
+											return;
+										};
+										let mut io = hyper_util::rt::TokioIo::new(upgraded);
+										let mut buf = [0u8; 64];
+										while let Ok(n) = io.read(&mut buf).await {
+											if n == 0 || io.write_all(&buf[..n]).await.is_err() {
+												break;
+											}
+										}
+									});
+								}
+								async move {
+									let resp = match upgrade {
+										Some(upgrade) => ::http::Response::builder()
+											.status(StatusCode::SWITCHING_PROTOCOLS)
+											.header(header::CONNECTION, "Upgrade")
+											.header(header::UPGRADE, upgrade)
+											.header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+										None => ::http::Response::builder().status(StatusCode::OK),
+									};
+									Ok::<_, Infallible>(
+										resp
+											.body(http_body_util::Empty::<bytes::Bytes>::new())
+											.unwrap(),
+									)
+								}
+							});
+						let io = hyper_util::rt::TokioIo::new(tls);
+						if negotiated_h2 {
+							let _ =
+								hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+									.serve_connection(io, service)
+									.await;
+						} else {
+							let _ = hyper::server::conn::http1::Builder::new()
+								.serve_connection(io, service)
+								.with_upgrades()
+								.await;
+						}
+					});
+				}
+			});
+			(addr, observed_rx)
+		}
+
+		/// A plaintext HTTP/1.1 listener routing to `upstream` over backend TLS, with no HTTP version
+		/// configured for the backend.
+		fn gateway_to_tls_backend(upstream: SocketAddr) -> TestBind {
+			let backend_tls: BackendTLS = ResolvedBackendTLS {
+				insecure: true,
+				..Default::default()
+			}
+			.try_into()
+			.unwrap();
+			let mut route = basic_route(upstream);
+			route.backends[0].inline_policies = vec![BackendTrafficPolicy::BackendTLS(backend_tls)];
+			setup_proxy_test("{}")
+				.unwrap()
+				.with_backend(upstream)
+				.with_bind(simple_bind())
+				.with_route(route)
+		}
+
+		async fn next_observed(rx: &mut mpsc::UnboundedReceiver<ObservedRequest>) -> ObservedRequest {
+			tokio::time::timeout(WAIT, rx.recv())
+				.await
+				.expect("upstream should receive the request")
+				.expect("upstream is running")
+		}
+
+		async fn send_plain_request(t: &TestBind) -> StatusCode {
+			let req = ::http::Request::builder()
+				.uri("http://lo/plain")
+				.body(crate::http::Body::empty())
+				.unwrap();
+			tokio::time::timeout(WAIT, t.serve_http(BIND_KEY).request(req))
+				.await
+				.expect("plain request should complete")
+				.unwrap()
+				.status()
+		}
+
+		fn assert_negotiated_h2(observed: &ObservedRequest) {
+			assert_eq!(
+				observed.alpn.as_deref(),
+				Some(b"h2".as_slice()),
+				"{observed:?}"
+			);
+			assert_eq!(observed.version, Version::HTTP_2, "{observed:?}");
+		}
+
+		#[tokio::test]
+		async fn websocket_upgrade_uses_http1_to_tls_backend_that_offers_h2() {
+			let (upstream, mut observed) = spawn_dual_alpn_tls_upstream().await;
+			let t = gateway_to_tls_backend(upstream);
+
+			// An ordinary request first, so a pooled HTTP/2 connection to the backend already exists.
+			assert_eq!(send_plain_request(&t).await, StatusCode::OK);
+			assert_negotiated_h2(&next_observed(&mut observed).await);
+
+			let mut res = tokio::time::timeout(
+				WAIT,
+				t.serve_http(BIND_KEY)
+					.request(ws_upgrade_request("http://lo/socket")),
+			)
+			.await
+			.expect("upgrade request should complete")
+			.unwrap();
+			let upgrade_seen = next_observed(&mut observed).await;
+			assert_eq!(
+				upgrade_seen.alpn.as_deref(),
+				Some(b"http/1.1".as_slice()),
+				"{upgrade_seen:?}"
+			);
+			assert_eq!(upgrade_seen.version, Version::HTTP_11);
+			assert_eq!(
+				upgrade_seen.upgrade.as_ref().map(HeaderValue::as_bytes),
+				Some(b"websocket".as_slice())
+			);
+			assert!(
+				upgrade_seen
+					.connection
+					.as_ref()
+					.and_then(|v| v.to_str().ok())
+					.is_some_and(|v| v.eq_ignore_ascii_case("upgrade")),
+				"{upgrade_seen:?}"
+			);
+			assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+			// The tunnel carries bytes end to end once switched.
+			let upgraded = tokio::time::timeout(WAIT, hyper::upgrade::on(&mut res))
+				.await
+				.expect("client upgrade should complete")
+				.unwrap();
+			let mut io = hyper_util::rt::TokioIo::new(upgraded);
+			io.write_all(b"ping").await.unwrap();
+			let mut echoed = [0u8; 4];
+			tokio::time::timeout(WAIT, io.read_exact(&mut echoed))
+				.await
+				.expect("upstream should echo through the tunnel")
+				.unwrap();
+			assert_eq!(&echoed, b"ping");
+
+			// Ordinary requests to the same backend keep negotiating HTTP/2 after the upgrade.
+			assert_eq!(send_plain_request(&t).await, StatusCode::OK);
+			assert_negotiated_h2(&next_observed(&mut observed).await);
 		}
 	}
 }

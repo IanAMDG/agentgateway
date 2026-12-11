@@ -939,6 +939,19 @@ pub fn is_grpc_request<B>(req: &::http::Request<B>) -> bool {
 	!req.uri().path().is_empty() && is_grpc_content_type(req.headers())
 }
 
+/// Whether the request asks the upstream to switch protocols with an HTTP/1.1 `Upgrade`, such as
+/// a WebSocket handshake. HTTP/2 cannot carry this (it drops `Connection` and `Upgrade`), so such a
+/// request must reach the upstream over HTTP/1.1. CONNECT is not an upgrade in this sense.
+pub fn is_http1_upgrade_request<B>(req: &::http::Request<B>) -> bool {
+	use ::headers::HeaderMapExt;
+	req.method() != ::http::Method::CONNECT
+		&& req.headers().contains_key(::http::header::UPGRADE)
+		&& req
+			.headers()
+			.typed_get::<::headers::Connection>()
+			.is_some_and(|c| c.contains(::http::header::UPGRADE))
+}
+
 pub fn is_grpc_content_type(headers: &HeaderMap) -> bool {
 	let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
 		return false;
