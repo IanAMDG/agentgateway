@@ -43,6 +43,7 @@ impl ProxyError {
 			| ProxyError::NoValidBackends
 			| ProxyError::BackendDoesNotExist => ProxyResponseReason::NoHealthyBackend,
 			ProxyError::UpgradeFailed(_, _)
+			| ProxyError::UpgradeRequiresHttp1
 			| ProxyError::InvalidRequest
 			| ProxyError::MethodNotAllowed
 			| ProxyError::ProcessingString(_)
@@ -317,6 +318,10 @@ pub enum ProxyError {
 	ResponseBodyBufferFailed(anyhow::Error),
 	#[error("request upgrade failed, backend tried {1:?} but {0:?} was requested")]
 	UpgradeFailed(Option<HeaderValue>, Option<HeaderValue>),
+	#[error(
+		"request upgrade cannot be sent upstream: the backend is configured for HTTP/2, which cannot carry an HTTP/1.1 upgrade"
+	)]
+	UpgradeRequiresHttp1,
 	#[error("mcp: {0}")]
 	MCP(mcp::Error),
 	/// A complete response the gateway sends instead of the upstream's, such as a `directResponse`
@@ -519,6 +524,9 @@ impl ProxyError {
 			ProxyError::ConcurrencyLimitExceeded { .. } => "concurrency limit exceeded",
 			ProxyError::InvalidRequest => "invalid request",
 			ProxyError::UpgradeFailed(_, _) => "request upgrade failed",
+			ProxyError::UpgradeRequiresHttp1 => {
+				"request upgrade is not supported: the backend is configured for HTTP/2"
+			},
 			ProxyError::MethodNotAllowed => "method not allowed",
 			ProxyError::RequestBodyBufferFailed(_) => "request body too large",
 			ProxyError::ResponseBodyBufferFailed(_) => "upstream response too large",
@@ -550,6 +558,7 @@ impl ProxyError {
 			ProxyError::CsrfValidationFailed => StatusCode::FORBIDDEN,
 
 			ProxyError::UpgradeFailed(_, _) => StatusCode::BAD_GATEWAY,
+			ProxyError::UpgradeRequiresHttp1 => StatusCode::BAD_GATEWAY,
 
 			// Should it be 4xx?
 			ProxyError::FilterError(_) => StatusCode::INTERNAL_SERVER_ERROR,

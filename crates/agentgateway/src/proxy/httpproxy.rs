@@ -3956,10 +3956,16 @@ async fn make_backend_call(
 	let client_certificate = req
 		.extensions()
 		.get::<http::backendtls::ClientCertificate>();
+	let upstream_version = required_upstream_version(&backend_call, &req);
+	if upstream_version == Some(::http::Version::HTTP_2) && http::is_http1_upgrade_request(&req) {
+		// The backend is pinned to HTTP/2, which drops `Connection` and `Upgrade`: the upstream would
+		// see an ordinary request. Refuse here instead of forwarding something the client did not send.
+		return Err(ProxyError::UpgradeRequiresHttp1);
+	}
 	let mut transport = build_backend_transport(
 		&inputs,
 		&backend_call,
-		required_upstream_version(&backend_call, &req),
+		upstream_version,
 		hbone_source,
 		client_certificate,
 	)
@@ -8207,6 +8213,14 @@ mod tests {
 		/// A plaintext HTTP/1.1 listener routing to `upstream` over backend TLS, with no HTTP version
 		/// configured for the backend.
 		fn gateway_to_tls_backend(upstream: SocketAddr) -> TestBind {
+			gateway_to_tls_backend_with_version(upstream, None)
+		}
+
+		/// As [`gateway_to_tls_backend`], with the backend's HTTP version pinned when `version` is set.
+		fn gateway_to_tls_backend_with_version(
+			upstream: SocketAddr,
+			version: Option<Version>,
+		) -> TestBind {
 			let backend_tls: BackendTLS = ResolvedBackendTLS {
 				insecure: true,
 				..Default::default()
@@ -8215,6 +8229,14 @@ mod tests {
 			.unwrap();
 			let mut route = basic_route(upstream);
 			route.backends[0].inline_policies = vec![BackendTrafficPolicy::BackendTLS(backend_tls)];
+			if version.is_some() {
+				route.backends[0]
+					.inline_policies
+					.push(BackendTrafficPolicy::HTTP(crate::types::backend::HTTP {
+						version,
+						..Default::default()
+					}));
+			}
 			setup_proxy_test("{}")
 				.unwrap()
 				.with_backend(upstream)
@@ -8305,6 +8327,39 @@ mod tests {
 			// Ordinary requests to the same backend keep negotiating HTTP/2 after the upgrade.
 			assert_eq!(send_plain_request(&t).await, StatusCode::OK);
 			assert_negotiated_h2(&next_observed(&mut observed).await);
+		}
+
+		#[tokio::test]
+		async fn websocket_upgrade_to_backend_pinned_to_http2_is_refused_without_contacting_upstream() {
+			let (upstream, mut observed) = spawn_dual_alpn_tls_upstream().await;
+			let t = gateway_to_tls_backend_with_version(upstream, Some(Version::HTTP_2));
+
+			let res = tokio::time::timeout(
+				WAIT,
+				t.serve_http(BIND_KEY)
+					.request(ws_upgrade_request("http://lo/socket")),
+			)
+			.await
+			.expect("upgrade request should complete")
+			.unwrap();
+			assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+			let body = tokio::time::timeout(WAIT, http_body_util::BodyExt::collect(res.into_body()))
+				.await
+				.expect("error body should arrive")
+				.unwrap()
+				.to_bytes();
+			assert!(
+				String::from_utf8_lossy(&body).contains("HTTP/2"),
+				"the refusal should name the cause: {:?}",
+				String::from_utf8_lossy(&body)
+			);
+
+			// The pin still applies to ordinary requests, and the refused upgrade never reached the
+			// upstream: the first request it sees is the ordinary one.
+			assert_eq!(send_plain_request(&t).await, StatusCode::OK);
+			let first_seen = next_observed(&mut observed).await;
+			assert_negotiated_h2(&first_seen);
+			assert!(first_seen.upgrade.is_none(), "{first_seen:?}");
 		}
 	}
 }
